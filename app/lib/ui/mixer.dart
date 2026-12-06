@@ -347,11 +347,19 @@ class _Readout extends StatelessWidget {
   Widget build(BuildContext context) => SizedBox(
     height: _OffsetControl.height,
     child: Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Text(label, style: context.texts.labelSmall?.copyWith(color: context.colors.onSurfaceVariant)),
+        Text(
+          label,
+          textAlign: TextAlign.center,
+          style: context.texts.labelSmall?.copyWith(color: context.colors.onSurfaceVariant),
+        ),
         const SizedBox(height: 6),
-        Text(value, style: context.texts.titleSmall?.copyWith(fontFeatures: tabular, fontWeight: FontWeight.w600)),
+        Text(
+          value,
+          textAlign: TextAlign.center,
+          style: context.texts.titleSmall?.copyWith(fontFeatures: tabular, fontWeight: FontWeight.w600),
+        ),
       ],
     ),
   );
