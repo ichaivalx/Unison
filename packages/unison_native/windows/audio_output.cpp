@@ -371,8 +371,9 @@ void stop() {
 }
 void offset(int64_t us) { networkReceiver.setOffsetUs(us); }
 std::string stats() {
-    std::string data = networkReceiver.statsJson(); data.pop_back();
+    // 与重建输出时“先清端点、再清延迟”的顺序配合，在同一把锁内读取延迟与端点，避免旧延迟配到新端点。
     std::lock_guard<std::mutex> lock(settingsMutex);
+    std::string data = networkReceiver.statsJson(); data.pop_back();
     const bool active = running.load();
     return data + ",\"outputDevice\":" + jsonString(active ? actualDevice : "") +
         ",\"outputEndpoint\":" + jsonString(active ? utf8(endpointId) : "") + "}";

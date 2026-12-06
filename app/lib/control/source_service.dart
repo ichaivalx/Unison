@@ -245,6 +245,7 @@ class SourceService implements Console {
   TimingPlan _plan = const TimingPlan(totalUs: 0, localDelayUs: 0, offsets: {});
   int? _sentNetworkBufferUs;
   int? _sentLocalDelayUs;
+  int _timingFailedAt = 0;
 
   /// 原生校准测量期间排程冻结
   bool _planFrozen = false;
@@ -389,7 +390,7 @@ class SourceService implements Console {
 
   void _replan() {
     _plan = _computePlan();
-    if (!_running) return;
+    if (!_running || (_timingFailedAt != 0 && nowUs - _timingFailedAt < _retryUs)) return;
     if (_networkBufferUs != _sentNetworkBufferUs) {
       final us = _networkBufferUs;
       _sentNetworkBufferUs = us;
@@ -397,7 +398,10 @@ class SourceService implements Console {
         try {
           await UnisonNative.setSourceLatencyUs(us);
         } catch (_) {
-          if (_sentNetworkBufferUs == us) _sentNetworkBufferUs = null;
+          if (_sentNetworkBufferUs == us) {
+            _sentNetworkBufferUs = null;
+            _timingFailedAt = nowUs;
+          }
           rethrow;
         }
       });
@@ -409,23 +413,30 @@ class SourceService implements Console {
         try {
           await UnisonNative.setLocalDelayUs(us);
         } catch (_) {
-          if (_sentLocalDelayUs == us) _sentLocalDelayUs = null;
+          if (_sentLocalDelayUs == us) {
+            _sentLocalDelayUs = null;
+            _timingFailedAt = nowUs;
+          }
           rethrow;
         }
       });
     }
   }
 
-  /// 统一更新接收端的当前出声端与保持延迟；排程冻结期间出声端变化时记录该设备
+  /// 统一更新接收端的当前出声端与保持延迟；出声端变化时清空稳定计时，排程冻结期间并记录该设备
   void _setEndpoint(_Peer peer, String? key, int? latencyUs) {
-    if (_planFrozen && peer.endpointKey != key) _endpointChanged.add(peer.id);
+    if (peer.endpointKey != key) {
+      if (_planFrozen) _endpointChanged.add(peer.id);
+      peer.resetStability();
+    }
     peer
       ..endpointKey = key
       ..heldLatencyUs = latencyUs;
   }
 
-  /// 按回报更新接收端的当前出声端及其保持的系统输出延迟。接收中而出声端为空或同一出声端
-  /// 延迟暂时未知（输出流重建、尚无渲染样本）时沿用原值；切到新出声端时立即切换，延迟允许为 null
+  /// 按回报更新接收端的当前出声端及其保持的系统输出延迟。接收中而出声端为空或延迟暂时未知
+  /// （输出流重建、尚无渲染样本）时沿用上一组出声端与延迟，等延迟就绪再切换；排程冻结期间
+  /// 只要上报的出声端与当前不同，即使延迟尚未就绪也记为已切换
   void _updateEndpoint(_Peer peer) {
     final stats = peer.stats;
     if (!peer.receive || stats == null || !stats.running) {
@@ -436,6 +447,8 @@ class SourceService implements Console {
     if (key.isEmpty) return;
     final latency = stats.outputLatencyUs;
     if (peer.endpointKey != key) {
+      if (_planFrozen) _endpointChanged.add(peer.id);
+      if (latency == null) return;
       _setEndpoint(peer, key, latency);
     } else if (latency != null) {
       final held = peer.heldLatencyUs;
