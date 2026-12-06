@@ -37,7 +37,6 @@ std::mutex settingsMutex;
 std::wstring selectedOutput, endpointId;
 bool usingDefaultOutput = true;
 std::string actualDevice;
-void setStatus(const std::string& value) { std::lock_guard<std::mutex> lock(settingsMutex); actualDevice = value; }
 unison::Receiver networkReceiver;
 std::thread worker;
 std::string utf8(const std::wstring& value) {
@@ -191,9 +190,16 @@ struct AudioOutput {
         if (FAILED(hr = renderer->ReleaseBuffer(capacity, AUDCLNT_BUFFERFLAGS_SILENT))) return hr;
         written = capacity;
         if (FAILED(hr = client->Start())) return hr;
-        setStatus(utf8(deviceName(device.Get())));
+        const std::string name = utf8(deviceName(device.Get()));
         LPWSTR currentId = nullptr;
-        if (SUCCEEDED(device->GetId(&currentId))) { std::lock_guard<std::mutex> lock(settingsMutex); endpointId = currentId; CoTaskMemFree(currentId); }
+        const bool haveId = SUCCEEDED(device->GetId(&currentId));
+        {
+            std::lock_guard<std::mutex> lock(settingsMutex);
+            actualDevice = name;
+            if (haveId) endpointId = currentId;
+            else endpointId.clear();
+        }
+        if (haveId) CoTaskMemFree(currentId);
         return S_OK;
     }
 
@@ -330,11 +336,11 @@ void renderLoop() {
         std::wstring id; { std::lock_guard<std::mutex> lock(settingsMutex); id = selectedOutput; }
         bool underrun = false;
         {
-            setStatus("");
+            { std::lock_guard<std::mutex> lock(settingsMutex); actualDevice.clear(); endpointId.clear(); }
+            networkReceiver.resetOutputTiming();
             AudioOutput output;
             HRESULT hr = output.open(id);
             if (SUCCEEDED(hr)) {
-                networkReceiver.resetOutputTiming();
                 while (running.load() && !rebuild.load()) {
                     if (WaitForSingleObject(output.event, 100) == WAIT_FAILED) break;
                     if (FAILED(hr = output.fill(networkReceiver))) break;
@@ -357,12 +363,19 @@ bool start(const std::string& source) {
     stop(); if (!networkReceiver.start(source)) return false;
     running = true; worker = std::thread(renderLoop); return true;
 }
-void stop() { running = false; if (worker.joinable()) worker.join(); networkReceiver.stop(); }
+void stop() {
+    running = false;
+    if (worker.joinable()) worker.join();
+    { std::lock_guard<std::mutex> lock(settingsMutex); actualDevice.clear(); endpointId.clear(); }
+    networkReceiver.stop();
+}
 void offset(int64_t us) { networkReceiver.setOffsetUs(us); }
 std::string stats() {
     std::string data = networkReceiver.statsJson(); data.pop_back();
     std::lock_guard<std::mutex> lock(settingsMutex);
-    return data + ",\"outputDevice\":" + jsonString(running.load() ? actualDevice : "") + "}";
+    const bool active = running.load();
+    return data + ",\"outputDevice\":" + jsonString(active ? actualDevice : "") +
+        ",\"outputEndpoint\":" + jsonString(active ? utf8(endpointId) : "") + "}";
 }
 std::vector<OutputDevice> devices() {
     HRESULT initialized = CoInitializeEx(nullptr, COINIT_MULTITHREADED);

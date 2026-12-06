@@ -180,6 +180,31 @@ int main() {
     std::this_thread::sleep_for(std::chrono::milliseconds(350));
     if (queued() != 0) { std::cerr << "Expired audio remains: " << receiver.statsJson(); return 10; }
     receiver.stop();
+    // 输出延迟：未渲染时为 null；即使未收到音频，首次 render 直接采用样本，后续按 EMA 平滑；resetOutputTiming 与 start 清空。
+    drain();
+    if (!receiver.start("127.0.0.1")) return 14;
+    if (receiver.statsJson().find("\"outputLatencyUs\":null") == std::string::npos) {
+        std::cerr << "Expected null outputLatencyUs after start: " << receiver.statsJson();
+        return 15;
+    }
+    receiver.render(output.data(), 240, 48000, unison::monotonicUs() + 100'000, true);
+    const double firstLatency = stat("outputLatencyUs");
+    if (std::abs(firstLatency - 100'000) > 15'000) {
+        std::cerr << "Unexpected initial outputLatencyUs=" << firstLatency << " json=" << receiver.statsJson();
+        return 16;
+    }
+    for (int i = 0; i < 20; ++i) receiver.render(output.data(), 240, 48000, unison::monotonicUs() + 300'000, true);
+    const double smoothedLatency = stat("outputLatencyUs");
+    if (!(smoothedLatency > firstLatency + 30'000 && smoothedLatency < 280'000)) {
+        std::cerr << "Unexpected smoothed outputLatencyUs=" << smoothedLatency << " json=" << receiver.statsJson();
+        return 17;
+    }
+    receiver.resetOutputTiming();
+    if (receiver.statsJson().find("\"outputLatencyUs\":null") == std::string::npos) {
+        std::cerr << "Expected null outputLatencyUs after resetOutputTiming: " << receiver.statsJson();
+        return 18;
+    }
+    receiver.stop();
 #ifdef _WIN32
     closesocket(socketFd);
     WSACleanup();

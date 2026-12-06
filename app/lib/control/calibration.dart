@@ -128,15 +128,15 @@ Map<String, int> channelDelays(Channels channels, double weight) {
 /// 校准换算的结果
 class CalibrationOutcome {
   const CalibrationOutcome({
-    required this.baseOffsets,
+    required this.extraUs,
     required this.channels,
     required this.unmeasured,
     required this.gaps,
     required this.missing,
   });
 
-  /// 测得中高频的设备按中高频与本机基准通道对齐的偏移（不含按频段的平移）
-  final Map<String, int> baseOffsets;
+  /// 测得中高频的接收端在系统上报之外的额外声学延迟
+  final Map<String, int> extraUs;
 
   /// 测得中高频的本机通道
   final Channels channels;
@@ -151,12 +151,12 @@ class CalibrationOutcome {
   final Set<String> missing;
 }
 
-/// 把测量换算为通道延迟与偏移。测量在开始时的设置下进行，测试音不含通道补偿：本机各通道的
-/// 到达已含本机延迟 [localDelayUs]；接收端到达 R 已含其当时生效的偏移 e。播放时本机各通道补偿到
-/// 基准通道，故以基准通道的到达 L 对齐，偏移为 e + (L − R)。本机延迟由之后的
-/// [normalizationShift] 统一调整
+/// 把测量换算为通道延迟与各接收端的额外声学延迟。测量在开始时的设置下进行，测试音不含通道补偿：
+/// 本机各通道的到达已含本机延迟 [localDelayUs]；接收端到达已含网络缓冲 [networkBufferUs] 与
+/// 当时下发的偏移 [offsets]
 CalibrationOutcome solveCalibration({
-  required Map<String, int> effective,
+  required int networkBufferUs,
+  required Map<String, int> offsets,
   required int localDelayUs,
   required Map<String, List<BandMeasurement>> local,
   required Map<String, List<BandMeasurement>> receivers,
@@ -171,10 +171,8 @@ CalibrationOutcome solveCalibration({
       channels[channel] = ChannelLatency(midUs: arrival - localDelayUs, gaps: gapsOf(measurements));
     }
   }
-  final base = channels[baseChannel(channels)];
-  if (base == null) throw const CalibrationFailure('本机未测到测试音');
-  final localArrival = base.midUs + localDelayUs;
-  final aligned = <String, int>{};
+  if (baseChannel(channels) == null) throw const CalibrationFailure('本机未测到测试音');
+  final extraUs = <String, int>{};
   final missing = <String>{};
   final gaps = <String, BandGaps>{};
   for (final MapEntry(key: id, value: measurements) in receivers.entries) {
@@ -183,20 +181,48 @@ CalibrationOutcome solveCalibration({
       missing.add(id);
       continue;
     }
-    aligned[id] = (effective[id] ?? 0) + localArrival - arrival;
+    extraUs[id] = arrival - networkBufferUs - (offsets[id] ?? 0);
     gaps[id] = gapsOf(measurements);
   }
-  if (aligned.isEmpty) throw const CalibrationFailure('未测到任何接收端的测试音');
-  return CalibrationOutcome(baseOffsets: aligned, channels: channels, unmeasured: unmeasured, gaps: gaps, missing: missing);
+  if (extraUs.isEmpty) throw const CalibrationFailure('未测到任何接收端的测试音');
+  return CalibrationOutcome(extraUs: extraUs, channels: channels, unmeasured: unmeasured, gaps: gaps, missing: missing);
 }
 
-/// 本机延迟与所有偏移同加的量，使各生效偏移都不小于 0（接收端不早于目标延迟发声）
-/// 且本机延迟尽量小：有偏移为负时推迟本机，各偏移都为正时先减少本机延迟
-int normalizationShift(int localDelayUs, Iterable<int> effective) {
-  if (effective.isEmpty) return 0;
-  final lowest = effective.reduce(min);
-  if (lowest < 0) return -lowest;
-  return -min(lowest, localDelayUs);
+/// 一次时序排程的结果
+class TimingPlan {
+  const TimingPlan({required this.totalUs, required this.localDelayUs, required this.offsets});
+
+  /// 全体对齐的总延迟（相对采集时刻）
+  final int totalUs;
+
+  /// 本机基准延迟（各通道补偿另加）
+  final int localDelayUs;
+
+  /// 各参与者应下发的偏移
+  final Map<String, int> offsets;
+}
+
+/// 按本机基准延迟 [localLatencyUs]、网络缓冲 [networkBufferUs] 与各参与接收端的输出延迟和对齐量
+/// 计算排程。尚未上报输出延迟的参与者不推高总延迟，但仍按同一公式获得下发偏移
+TimingPlan planTiming({
+  required int networkBufferUs,
+  required int localLatencyUs,
+  required Map<String, ({int? outputLatencyUs, int alignUs})> receivers,
+}) {
+  var total = localLatencyUs;
+  for (final receiver in receivers.values) {
+    if (receiver.outputLatencyUs case final outputLatencyUs?) {
+      total = max(total, outputLatencyUs + networkBufferUs + receiver.alignUs);
+    }
+  }
+  return TimingPlan(
+    totalUs: total,
+    localDelayUs: total - localLatencyUs,
+    offsets: {
+      for (final MapEntry(:key, :value) in receivers.entries)
+        key: total - networkBufferUs - value.alignUs,
+    },
+  );
 }
 
 class CalibrationFailure implements Exception {

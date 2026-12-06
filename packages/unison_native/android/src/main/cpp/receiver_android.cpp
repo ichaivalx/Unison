@@ -11,6 +11,9 @@
 #include <time.h>
 
 namespace {
+// 开流初期等待系统提供实测时间戳的最长时间；期间输出静音而不按推算位置渲染，避免高延迟输出开流爆音。
+constexpr int64_t kTimestampWaitUs = 1'000'000;
+
 class AndroidReceiver {
 public:
     unison::Receiver receiver;
@@ -98,6 +101,7 @@ private:
     std::atomic<int> outputRate{0};
     std::atomic<int> outputDeviceId{0}, outputSharing{0}, outputPerformance{0}, outputUsage{0};
     std::atomic<int64_t> outputFramesWritten{0};
+    std::atomic<int64_t> streamOpenedAtUs{0};
     int streamXruns = 0;
     AAudioStream* stream = nullptr;
     bool stampValid = false;
@@ -120,6 +124,9 @@ private:
         }
         if (real) {
             firstFrameUs = stampTimeNs / 1000 + static_cast<int64_t>((written - stampFrame) * 1e6 / rate);
+        } else if (now - self.streamOpenedAtUs.load() < kTimestampWaitUs) {
+            std::fill_n(static_cast<float*>(audio), static_cast<size_t>(frames) * 2, 0.0f);
+            return AAUDIO_CALLBACK_RESULT_CONTINUE;
         } else {
             int64_t queued = std::max<int64_t>(0, written - AAudioStream_getFramesRead(stream));
             queued = std::max<int64_t>(queued, AAudioStream_getBufferSizeInFrames(stream));
@@ -163,6 +170,7 @@ private:
         outputRate.store(AAudioStream_getSampleRate(stream));
         streamXruns = 0;
         receiver.resetOutputTiming();
+        streamOpenedAtUs.store(unison::monotonicUs());
         if (AAudioStream_requestStart(stream) != AAUDIO_OK) {
             closeStream();
             return false;

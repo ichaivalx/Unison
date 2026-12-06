@@ -132,9 +132,9 @@ struct Receiver::State {
     struct ClockSample { double rtt; double offset; };
     using PacketMap = std::map<std::pair<int64_t, uint32_t>, Packet>;
     struct Statistics {
-        bool running, selected, clockReady, realTimestamp;
+        bool running, selected, clockReady, realTimestamp, hasOutputLatency;
         in_addr sourceIp;
-        double clockOffset, minRtt, bufferMs, errorUs, correction, userOffsetUs;
+        double clockOffset, minRtt, bufferMs, errorUs, correction, userOffsetUs, outputLatencyUs;
         uint64_t lost, late, relocations, xruns;
         uint64_t latePacketsPerSecond;
         double lateAvgMs, lateMaxMs;
@@ -189,6 +189,8 @@ struct Receiver::State {
     double lateWindowSumUs = 0, lateWindowMaxUs = 0;
     uint64_t relocations = 0;
     bool realTimestamp = false;
+    bool hasOutputLatency = false;
+    double outputLatencyUs = 0;
     double kernelScale = 1;
 #ifdef _WIN32
     bool winsock = false;
@@ -249,8 +251,8 @@ struct Receiver::State {
 
     Statistics snapshot() {
         std::lock_guard<std::mutex> lock(mutex);
-        return {running.load(), selected, clockReady, realTimestamp, source.sin_addr,
-                clockOffset, minRtt, bufferMs, errorUs, correction, userOffsetUs,
+        return {running.load(), selected, clockReady, realTimestamp, hasOutputLatency, source.sin_addr,
+                clockOffset, minRtt, bufferMs, errorUs, correction, userOffsetUs, outputLatencyUs,
                 lost, late, relocations, xruns.load(), latePacketsPerSecond, lateAvgMs, lateMaxMs, packets.size()};
     }
 
@@ -542,6 +544,8 @@ bool Receiver::start(const std::string& sourceIp) {
         s.selected = false;
         s.lost = s.late = s.relocations = 0;
         s.realTimestamp = false;
+        s.hasOutputLatency = false;
+        s.outputLatencyUs = 0;
     }
     if (s.fixedSource) {
         sockaddr_in address{};
@@ -593,6 +597,8 @@ void Receiver::resetOutputTiming() {
     s.reading = false;
     s.lastRenderAtUs = 0;
     s.errorUs = s.integral = s.correction = 0;
+    s.hasOutputLatency = false;
+    s.outputLatencyUs = 0;
 }
 
 void Receiver::addXruns(uint32_t count) { state_->xruns.fetch_add(count); }
@@ -601,11 +607,20 @@ void Receiver::render(float* stereo, int frames, int deviceRate, int64_t firstFr
     auto& s = *state_;
     std::fill(stereo, stereo + frames * 2, 0.0f);
     std::lock_guard<std::mutex> lock(s.mutex);
-    s.lastRenderAtUs = monotonicUs();
+    const int64_t now = monotonicUs();
+    s.lastRenderAtUs = now;
     s.realTimestamp = realTimestamp;
+    const double duration = static_cast<double>(frames) / deviceRate;
+    const double latency = static_cast<double>(firstFrameUs - now);
+    if (!s.hasOutputLatency) {
+        s.outputLatencyUs = latency;
+        s.hasOutputLatency = true;
+    } else {
+        const double alpha = duration / (0.25 + duration);
+        s.outputLatencyUs += alpha * (latency - s.outputLatencyUs);
+    }
     if (!s.running.load() || !s.clockReady || !s.haveAudio) return;
     double desired = firstFrameUs + s.clockOffset - s.userOffsetUs;
-    double duration = static_cast<double>(frames) / deviceRate;
     if (!s.reading) {
         s.readTime = desired;
         s.reading = true;
@@ -652,7 +667,11 @@ std::string Receiver::statsJson() {
         << ",\"relocations\":" << s.relocations
         << ",\"xruns\":" << s.xruns
         << ",\"offsetMs\":" << s.userOffsetUs / 1000
-        << ",\"realTimestamp\":" << (s.realTimestamp ? "true" : "false") << "}";
+        << ",\"realTimestamp\":" << (s.realTimestamp ? "true" : "false")
+        << ",\"outputLatencyUs\":";
+    if (s.hasOutputLatency) out << std::llround(s.outputLatencyUs);
+    else out << "null";
+    out << "}";
     return out.str();
 }
 

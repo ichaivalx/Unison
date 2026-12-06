@@ -97,6 +97,8 @@ Map<String, Object?> statsToJson(ReceiverStats s) => {
   'speedPpm': s.speedPpm,
   'realTimestamp': s.realTimestamp,
   'outputDevice': s.outputDevice,
+  'outputEndpoint': s.outputEndpoint,
+  'outputLatencyUs': s.outputLatencyUs,
 };
 
 ReceiverStats? statsFromJson(Object? json) {
@@ -115,6 +117,8 @@ ReceiverStats? statsFromJson(Object? json) {
     speedPpm: (json['speedPpm'] as num?)?.toDouble() ?? 0,
     realTimestamp: json['realTimestamp'] == true,
     outputDevice: json['outputDevice'] as String? ?? '',
+    outputEndpoint: json['outputEndpoint'] as String? ?? '',
+    outputLatencyUs: (json['outputLatencyUs'] as num?)?.toInt(),
   );
 }
 
@@ -128,7 +132,8 @@ class DeviceView {
     required this.online,
     required this.receive,
     required this.receiving,
-    required this.offsetUs,
+    required this.trimUs,
+    required this.calibrated,
     required this.volume,
     required this.actualVolume,
     required this.stats,
@@ -139,7 +144,7 @@ class DeviceView {
   final String name;
   final DevicePlatform platform;
 
-  /// 音源设备本身（不接收，没有偏移）
+  /// 音源设备本身（不接收，没有出声端）
   final bool isSource;
   final bool online;
 
@@ -149,8 +154,11 @@ class DeviceView {
   /// 音源正向其发送音频
   final bool receiving;
 
-  /// 当前生效的偏移（含按频段对齐的平移），正值更晚发声
-  final int offsetUs;
+  /// 当前出声端的手动微调（正值更晚发声）；当前无出声端时为 null
+  final int? trimUs;
+
+  /// 当前出声端是否已校准
+  final bool calibrated;
   final VolumeSetting volume;
   final double? actualVolume;
   final ReceiverStats? stats;
@@ -166,7 +174,8 @@ class DeviceView {
     'online': online,
     'receive': receive,
     'receiving': receiving,
-    'offsetUs': offsetUs,
+    'trimUs': trimUs,
+    'calibrated': calibrated,
     'volume': volume.toJson(),
     'actualVolume': actualVolume,
     'stats': stats == null ? null : statsToJson(stats!),
@@ -181,7 +190,8 @@ class DeviceView {
     online: json['online'] == true,
     receive: json['receive'] == true,
     receiving: json['receiving'] == true,
-    offsetUs: (json['offsetUs'] as num?)?.toInt() ?? 0,
+    trimUs: (json['trimUs'] as num?)?.toInt(),
+    calibrated: json['calibrated'] == true,
     volume: VolumeSetting.fromJson(json['volume']),
     actualVolume: (json['actualVolume'] as num?)?.toDouble(),
     stats: statsFromJson(json['stats']),
@@ -266,7 +276,8 @@ class ChannelView {
 class SourceView {
   const SourceView({
     required this.running,
-    required this.latencyUs,
+    required this.networkBufferUs,
+    required this.totalLatencyUs,
     required this.localDelayUs,
     required this.error,
     required this.sessions,
@@ -275,9 +286,14 @@ class SourceView {
   });
 
   final bool running;
-  final int latencyUs;
 
-  /// 对所有会话的基础本机延迟，各通道的补偿另加
+  /// 网络缓冲：包内播放时刻相对采集时刻的提前量
+  final int networkBufferUs;
+
+  /// 全体对齐的总延迟（相对采集时刻）
+  final int totalLatencyUs;
+
+  /// 对所有会话的基础本机延迟（排程结果），各通道的补偿另加
   final int localDelayUs;
   final String? error;
 
@@ -292,7 +308,8 @@ class SourceView {
 
   Map<String, Object?> toJson() => {
     'running': running,
-    'latencyUs': latencyUs,
+    'networkBufferUs': networkBufferUs,
+    'totalLatencyUs': totalLatencyUs,
     'localDelayUs': localDelayUs,
     'error': error,
     'sessions': [for (final session in sessions) session.toJson()],
@@ -302,7 +319,8 @@ class SourceView {
 
   static SourceView fromJson(Map json) => SourceView(
     running: json['running'] == true,
-    latencyUs: (json['latencyUs'] as num?)?.toInt() ?? 0,
+    networkBufferUs: (json['networkBufferUs'] as num?)?.toInt() ?? 0,
+    totalLatencyUs: (json['totalLatencyUs'] as num?)?.toInt() ?? 0,
     localDelayUs: (json['localDelayUs'] as num?)?.toInt() ?? 0,
     error: json['error'] as String?,
     sessions: [for (final session in (json['sessions'] as List? ?? const [])) SessionView.fromJson(session as Map)],

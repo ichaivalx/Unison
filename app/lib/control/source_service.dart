@@ -14,6 +14,51 @@ import 'protocol.dart';
 import 'transport.dart';
 import 'volume.dart';
 
+/// 接收端某个系统输出（出声端）的延迟档案，保存在音源上
+class _Endpoint {
+  _Endpoint({
+    this.name = '',
+    this.extraUs = 0,
+    this.trimUs = 0,
+    BandGaps? gaps,
+    this.calibrated = false,
+  }) : gaps = gaps ?? {};
+
+  String name;
+
+  /// 系统上报之外的额外声学延迟，校准测得
+  int extraUs;
+
+  /// 手动微调，正值更晚出声；校准该出声端时清零
+  int trimUs;
+  BandGaps gaps;
+  bool calibrated;
+
+  _Endpoint copy() => _Endpoint(
+    name: name,
+    extraUs: extraUs,
+    trimUs: trimUs,
+    gaps: Map.of(gaps),
+    calibrated: calibrated,
+  );
+
+  Map<String, Object?> toJson() => {
+    'name': name,
+    'extraUs': extraUs,
+    'trimUs': trimUs,
+    'gaps': gapsToJson(gaps),
+    'calibrated': calibrated,
+  };
+
+  static _Endpoint fromJson(Map json) => _Endpoint(
+    name: json['name'] as String? ?? '',
+    extraUs: (json['extraUs'] as num?)?.toInt() ?? 0,
+    trimUs: (json['trimUs'] as num?)?.toInt() ?? 0,
+    gaps: gapsFromJson(json['gaps']),
+    calibrated: json['calibrated'] == true,
+  );
+}
+
 /// 一台接收端：设置保存在音源上，连接期间另有运行状态
 class _Peer {
   _Peer(
@@ -21,25 +66,29 @@ class _Peer {
     this.name = '',
     this.platform = DevicePlatform.android,
     this.receive = false,
-    this.baseOffsetUs = 0,
     this.volume = VolumeSetting.initial,
-    BandGaps? gaps,
-  }) : gaps = gaps ?? {};
+    Map<String, _Endpoint>? endpoints,
+  }) : endpoints = endpoints ?? {};
 
   final String id;
   String name;
   DevicePlatform platform;
   bool receive;
-
-  /// 按中高频对齐的偏移，不含按频段的平移
-  int baseOffsetUs;
   VolumeSetting volume;
-  BandGaps gaps;
+
+  /// 各系统输出端（key 为 outputEndpoint）的延迟档案
+  Map<String, _Endpoint> endpoints;
 
   Connection? connection;
   int? receiverId;
   ReceiverStats? stats;
   double? actualVolume;
+
+  /// 当前上报的系统输出端 key 及其保持的系统输出延迟（微秒）
+  String? endpointKey;
+  int? heldLatencyUs;
+
+  _Endpoint? get currentEndpoint => endpointKey == null ? null : endpoints[endpointKey];
 
   /// 上次下发的设置及时刻；设备回报与之一致前定期重发
   String? applied;
@@ -70,9 +119,8 @@ class _Peer {
     'name': name,
     'platform': platform.name,
     'receive': receive,
-    'baseOffsetUs': baseOffsetUs,
     'volume': volume.toJson(),
-    'gaps': gapsToJson(gaps),
+    'endpoints': {for (final MapEntry(:key, :value) in endpoints.entries) key: value.toJson()},
   };
 
   static _Peer fromJson(String id, Map json) => _Peer(
@@ -80,17 +128,19 @@ class _Peer {
     name: json['name'] as String? ?? '',
     platform: DevicePlatform.values.asNameMap()[json['platform']] ?? DevicePlatform.android,
     receive: json['receive'] == true,
-    baseOffsetUs: (json['baseOffsetUs'] as num?)?.toInt() ?? 0,
     volume: VolumeSetting.fromJson(json['volume']),
-    gaps: gapsFromJson(json['gaps']),
+    endpoints: {
+      if (json['endpoints'] case final Map stored)
+        for (final MapEntry(:key, :value) in stored.entries)
+          if (key is String && value is Map) key: _Endpoint.fromJson(value),
+    },
   );
 }
 
 /// 校准前的设置，用于撤销
 typedef _Snapshot = ({
-  int localDelayUs,
   Channels channels,
-  Map<String, ({int base, BandGaps gaps})> peers,
+  Map<String, Map<String, _Endpoint>> peers,
 });
 
 /// 音源设备上的控制服务：维护全部设置与状态，接受各控制台的连接与操作
@@ -99,14 +149,16 @@ class SourceService implements Console {
 
   static const _peersKey = 'source.peers';
   static const _enabledKey = 'source.enabled';
-  static const _latencyKey = 'source.latencyUs';
-  static const _localDelayKey = 'source.localDelayUs';
+  static const _networkBufferKey = 'source.networkBufferUs';
   static const _weightKey = 'band.weight';
   static const _channelsKey = 'calibration.channels';
   static const _boostKey = 'calibration.boost';
   static const _boostLevelKey = 'calibration.boostLevel';
 
-  static const _defaultLatencyUs = 50000;
+  static const _defaultNetworkBufferUs = 30000;
+
+  /// 同一出声端系统输出延迟的保持阈值：避免几毫秒波动引起全体重排
+  static const _latencyHoldUs = 10000;
 
   /// 设备回报与下发不一致时，距上次下发此时间后重发
   static const _retryUs = 2000000;
@@ -118,7 +170,7 @@ class SourceService implements Console {
   static const _stableTimeoutUs = 60000000;
 
   /// 校准期间不能修改的时序设置
-  static const _timing = {Command.latency, Command.localDelay, Command.offset, Command.bandWeight};
+  static const _timing = {Command.networkBuffer, Command.trim, Command.bandWeight};
 
   static Future<SourceService> start() async {
     final service = SourceService._();
@@ -172,6 +224,7 @@ class SourceService implements Console {
     _restoreVolumes(immediate: true);
     _links.clear();
     for (final peer in _peers.values) {
+      _setEndpoint(peer, null, null);
       peer
         ..connection = null
         ..stats = null
@@ -184,12 +237,20 @@ class SourceService implements Console {
   final _prefs = LocalSettings.prefs;
   final Map<String, _Peer> _peers = {};
   late bool _enabled = _prefs.getBool(_enabledKey) ?? false;
-  late int _latencyUs = _prefs.getInt(_latencyKey) ?? _defaultLatencyUs;
-  late int _localDelayUs = _prefs.getInt(_localDelayKey) ?? 0;
+  late int _networkBufferUs = _prefs.getInt(_networkBufferKey) ?? _defaultNetworkBufferUs;
   late double _weight = _prefs.getDouble(_weightKey) ?? 0;
   late Channels _channels = channelsFromJson(_decode(_prefs.getString(_channelsKey)));
   late bool _boost = _prefs.getBool(_boostKey) ?? true;
   late double _boostLevel = _prefs.getDouble(_boostLevelKey) ?? 0.6;
+  TimingPlan _plan = const TimingPlan(totalUs: 0, localDelayUs: 0, offsets: {});
+  int? _sentNetworkBufferUs;
+  int? _sentLocalDelayUs;
+
+  /// 原生校准测量期间排程冻结
+  bool _planFrozen = false;
+
+  /// 本次校准测量期间发生过出声端切换的接收端 id
+  final Set<String> _endpointChanged = {};
 
   SourceStatus? _status;
   MediaState? _media;
@@ -235,7 +296,7 @@ class SourceService implements Console {
         if (key is String && value is Map) _peers[key] = _Peer.fromJson(key, value);
       }
     }
-    _normalize();
+    _plan = _computePlan();
     UnisonNative.sourceStatus.listen((status) {
       // 实际停止（如通知上停止音源、音源进程退出）：下次启动 App 不再自动启动
       if (_running && !status.running && _enabled && !_starting) {
@@ -294,10 +355,10 @@ class SourceService implements Console {
     _publish();
   }
 
-  /// 应下发给设备的接收开关、偏移与音量
+  /// 应下发给设备的接收开关、偏移与音量；非参与者偏移为 0
   ({bool receive, int offset, double? volume}) _desired(_Peer peer) => (
     receive: peer.receive,
-    offset: _effectiveOffset(peer),
+    offset: _plan.offsets[peer.id] ?? 0,
     volume: _boosted[peer.id] ?? peer.volume.target(_sourceVolume),
   );
 
@@ -309,7 +370,80 @@ class SourceService implements Console {
         (desired.volume == null || peer.reportedVolume == desired.volume);
   }
 
-  int _effectiveOffset(_Peer peer) => peer.baseOffsetUs + bandShift(_weight, peer.gaps, _localGaps);
+  /// 接收端当前出声端的对齐量：extra − trim − shift
+  int _alignUs(_Peer peer) {
+    final endpoint = peer.currentEndpoint;
+    if (endpoint == null) return 0;
+    return endpoint.extraUs - endpoint.trimUs - bandShift(_weight, endpoint.gaps, _localGaps);
+  }
+
+  TimingPlan _computePlan() => planTiming(
+    networkBufferUs: _networkBufferUs,
+    localLatencyUs: _channels[baseChannel(_channels)]?.midUs ?? 0,
+    receivers: {
+      for (final peer in _peers.values)
+        if (peer.receive && peer.connection != null)
+          peer.id: (outputLatencyUs: peer.heldLatencyUs, alignUs: _alignUs(peer)),
+    },
+  );
+
+  void _replan() {
+    _plan = _computePlan();
+    if (!_running) return;
+    if (_networkBufferUs != _sentNetworkBufferUs) {
+      final us = _networkBufferUs;
+      _sentNetworkBufferUs = us;
+      _guard(() async {
+        try {
+          await UnisonNative.setSourceLatencyUs(us);
+        } catch (_) {
+          if (_sentNetworkBufferUs == us) _sentNetworkBufferUs = null;
+          rethrow;
+        }
+      });
+    }
+    if (_plan.localDelayUs != _sentLocalDelayUs) {
+      final us = _plan.localDelayUs;
+      _sentLocalDelayUs = us;
+      _guard(() async {
+        try {
+          await UnisonNative.setLocalDelayUs(us);
+        } catch (_) {
+          if (_sentLocalDelayUs == us) _sentLocalDelayUs = null;
+          rethrow;
+        }
+      });
+    }
+  }
+
+  /// 统一更新接收端的当前出声端与保持延迟；排程冻结期间出声端变化时记录该设备
+  void _setEndpoint(_Peer peer, String? key, int? latencyUs) {
+    if (_planFrozen && peer.endpointKey != key) _endpointChanged.add(peer.id);
+    peer
+      ..endpointKey = key
+      ..heldLatencyUs = latencyUs;
+  }
+
+  /// 按回报更新接收端的当前出声端及其保持的系统输出延迟。接收中而出声端为空或同一出声端
+  /// 延迟暂时未知（输出流重建、尚无渲染样本）时沿用原值；切到新出声端时立即切换，延迟允许为 null
+  void _updateEndpoint(_Peer peer) {
+    final stats = peer.stats;
+    if (!peer.receive || stats == null || !stats.running) {
+      _setEndpoint(peer, null, null);
+      return;
+    }
+    final key = stats.outputEndpoint;
+    if (key.isEmpty) return;
+    final latency = stats.outputLatencyUs;
+    if (peer.endpointKey != key) {
+      _setEndpoint(peer, key, latency);
+    } else if (latency != null) {
+      final held = peer.heldLatencyUs;
+      if (held == null || (latency - held).abs() > _latencyHoldUs) {
+        _setEndpoint(peer, key, latency);
+      }
+    }
+  }
 
   /// 接收端与本机基准通道对齐
   BandGaps get _localGaps => localGapsOf(_channels);
@@ -347,9 +481,16 @@ class SourceService implements Console {
     _starting = true;
     await _guard(() async {
       _error = null;
+      _plan = _computePlan();
+      final networkBufferUs = _networkBufferUs;
+      final localDelayUs = _plan.localDelayUs;
       final delays = channelDelays(_channels, _weight);
       _sentChannelDelays = delays;
-      await UnisonNative.startSource(latencyUs: _latencyUs, localDelayUs: _localDelayUs, channelDelays: delays);
+      _sentNetworkBufferUs = null;
+      _sentLocalDelayUs = null;
+      await UnisonNative.startSource(latencyUs: networkBufferUs, localDelayUs: localDelayUs, channelDelays: delays);
+      _sentNetworkBufferUs ??= networkBufferUs;
+      _sentLocalDelayUs ??= localDelayUs;
     });
     _starting = false;
   }
@@ -370,6 +511,7 @@ class SourceService implements Console {
             ..reportedOffsetUs = (message['offsetUs'] as num?)?.toInt()
             ..reportedVolume = (message['appliedVolume'] as num?)?.toDouble()
             ..blackout = message['blackout'] == true;
+          _updateEndpoint(peer);
           if (!_synced(peer)) {
             peer.resetStability();
           } else if (!peer.confirmed) {
@@ -420,6 +562,7 @@ class SourceService implements Console {
       _links.remove(old);
       old.close();
     }
+    _setEndpoint(peer, null, null);
     peer
       ..name = message['name'] as String? ?? peer.name
       ..platform = DevicePlatform.values.asNameMap()[message['platform']] ?? peer.platform
@@ -442,6 +585,7 @@ class SourceService implements Console {
     final peer = _links.remove(connection);
     if (peer == null || !identical(peer.connection, connection)) return;
     _boosted.remove(peer.id);
+    _setEndpoint(peer, null, null);
     peer
       ..connection = null
       ..stats = null
@@ -478,21 +622,21 @@ class SourceService implements Console {
           _error = null;
           _guard(UnisonNative.stopSource);
         }
-      case Command.latency:
+      case Command.networkBuffer:
         if (args['us'] case final num us) {
-          _latencyUs = max(0, us.toInt());
-          _prefs.setInt(_latencyKey, _latencyUs);
-          if (_running) _guard(() => UnisonNative.setSourceLatencyUs(_latencyUs));
+          _networkBufferUs = max(0, us.toInt());
+          _prefs.setInt(_networkBufferKey, _networkBufferUs);
         }
-      case Command.localDelay:
-        if (args['us'] case final num us) _setLocalDelay(max(0, us.toInt()));
-      case Command.offset:
-        // 按增量调整：归一化会平移所有偏移，连续调节时绝对值的基准会变
-        if (args['deltaUs'] case final num delta) {
-          if (peer != null) {
-            peer.baseOffsetUs += delta.toInt();
-            _savePeers();
-            _normalize();
+      case Command.trim:
+        if (peer != null) {
+          if (args['deltaUs'] case final num delta) {
+            if (peer.endpointKey case final key?) {
+              final deviceName = peer.stats?.outputDevice ?? '';
+              final endpoint = peer.endpoints.putIfAbsent(key, () => _Endpoint(name: deviceName));
+              if (deviceName.isNotEmpty) endpoint.name = deviceName;
+              endpoint.trimUs += delta.toInt();
+              _savePeers();
+            }
           }
         }
       case Command.volume:
@@ -518,6 +662,7 @@ class SourceService implements Console {
       case Command.receive:
         if (peer != null) {
           peer.receive = args['on'] == true;
+          if (!peer.receive) _setEndpoint(peer, null, null);
           _savePeers();
         }
       case Command.blackout:
@@ -549,28 +694,10 @@ class SourceService implements Console {
         if (args['weight'] case final num weight) {
           _weight = weight.toDouble().clamp(0.0, 1.0).toDouble();
           _prefs.setDouble(_weightKey, _weight);
-          _normalize();
           _syncChannelDelays();
         }
     }
     _publish();
-  }
-
-  /// 使所有已知设备（含离线的）的生效偏移不小于 0；[minimize] 时并使本机延迟尽量小
-  void _normalize({bool minimize = true}) {
-    final shift = normalizationShift(_localDelayUs, [for (final peer in _peers.values) _effectiveOffset(peer)]);
-    if (shift == 0 || (!minimize && shift < 0)) return;
-    for (final peer in _peers.values) {
-      peer.baseOffsetUs += shift;
-    }
-    _savePeers();
-    _setLocalDelay(_localDelayUs + shift);
-  }
-
-  void _setLocalDelay(int us) {
-    _localDelayUs = us;
-    _prefs.setInt(_localDelayKey, us);
-    if (_running) _guard(() => UnisonNative.setLocalDelayUs(us));
   }
 
   // ---- 校准 ----
@@ -598,17 +725,26 @@ class SourceService implements Console {
     }
     _cancelled = false;
     _calibration = const CalibrationView(stage: CalibrationStage.running, description: '准备中');
-    // 测量在此时的设置下进行；期间时序设置冻结
-    final effective = {for (final peer in peers.values) peer.id: _effectiveOffset(peer)};
     final undo = (
-      localDelayUs: _localDelayUs,
       channels: _channels,
-      peers: {for (final peer in _peers.values) peer.id: (base: peer.baseOffsetUs, gaps: peer.gaps)},
+      peers: {
+        for (final peer in _peers.values)
+          peer.id: {for (final MapEntry(:key, :value) in peer.endpoints.entries) key: value.copy()},
+      },
     );
     _publish(immediate: true);
     try {
       if (_boost) _raiseVolumes(peers.values);
       await _waitStable(peers.values);
+      // 同步稳定后冻结排程，测量按此刻的设置换算
+      _planFrozen = true;
+      _endpointChanged.clear();
+      final startNetworkBufferUs = _networkBufferUs;
+      final startLocalDelayUs = _plan.localDelayUs;
+      final startOffsets = {for (final peer in peers.values) peer.id: _plan.offsets[peer.id] ?? 0};
+      final startEndpoints = {
+        for (final peer in peers.values) peer.id: (key: peer.endpointKey, name: peer.stats?.outputDevice ?? ''),
+      };
       final result = await UnisonNative.calibrate(
         receiverIds: peers.keys.toList(),
         bands: CalibrationBand.values,
@@ -625,8 +761,9 @@ class SourceService implements Console {
       // 计算期间取消的不应用
       if (_cancelled) throw const CalibrationFailure('已取消');
       final outcome = solveCalibration(
-        effective: effective,
-        localDelayUs: undo.localDelayUs,
+        networkBufferUs: startNetworkBufferUs,
+        offsets: startOffsets,
+        localDelayUs: startLocalDelayUs,
         local: {for (final channel in result.local) channel.channel: channel.measurements},
         receivers: {
           for (final MapEntry(key: rid, value: peer) in peers.entries)
@@ -635,18 +772,33 @@ class SourceService implements Console {
       );
       _undo = undo;
       _channels = outcome.channels;
-      for (final peer in _peers.values) {
-        peer.baseOffsetUs = outcome.baseOffsets[peer.id] ?? peer.baseOffsetUs;
-        if (outcome.gaps[peer.id] case final gaps?) peer.gaps = gaps;
+      final switched = <String>{};
+      for (final peer in peers.values) {
+        final extra = outcome.extraUs[peer.id];
+        if (extra == null) continue;
+        final start = startEndpoints[peer.id]!;
+        final key = start.key;
+        if (key == null || _endpointChanged.contains(peer.id)) {
+          switched.add(peer.id);
+          continue;
+        }
+        final deviceName = peer.stats?.outputDevice ?? '';
+        peer.endpoints[key] = _Endpoint(
+          name: deviceName.isNotEmpty ? deviceName : start.name,
+          extraUs: extra,
+          trimUs: 0,
+          gaps: outcome.gaps[peer.id],
+          calibrated: true,
+        );
       }
       _saveCalibration();
-      _normalize();
+      _replan();
       _syncChannelDelays();
       _calibration = CalibrationView(
         stage: CalibrationStage.done,
         canUndo: true,
         rows: [
-          CalibrationRow(name: LocalSettings.deviceName, result: '本机延迟 ${formatMs(_localDelayUs)}'),
+          CalibrationRow(name: LocalSettings.deviceName, result: '本机延迟 ${formatMs(_plan.localDelayUs)}'),
           for (final channel in _channelViews())
             CalibrationRow(
               name: '本机 · ${channelName(channel.channel)}',
@@ -658,13 +810,16 @@ class SourceService implements Console {
           for (final channel in outcome.unmeasured)
             CalibrationRow(name: '本机 · ${channelName(channel)}', result: '未测到测试音'),
           for (final peer in peers.values)
-            outcome.missing.contains(peer.id)
-                ? CalibrationRow(name: peer.name, result: '未测到测试音')
-                : CalibrationRow(
-                    name: peer.name,
-                    result: formatOffset(_effectiveOffset(peer)),
-                    detail: bandNote(peer.gaps, _localGaps),
-                  ),
+            if (outcome.missing.contains(peer.id))
+              CalibrationRow(name: peer.name, result: '未测到测试音')
+            else if (switched.contains(peer.id))
+              CalibrationRow(name: peer.name, result: '输出已切换，未采用')
+            else
+              CalibrationRow(
+                name: peer.name,
+                result: '额外延迟 ${formatMs(outcome.extraUs[peer.id]!)}',
+                detail: bandNote(outcome.gaps[peer.id]!, _localGaps),
+              ),
         ],
       );
       _publish();
@@ -673,6 +828,7 @@ class SourceService implements Console {
     } catch (e) {
       _failCalibration(_cancelled ? '已取消' : (e is UnsupportedError ? '${e.message}' : '$e'));
     } finally {
+      _planFrozen = false;
       _restoreVolumes();
     }
   }
@@ -699,10 +855,11 @@ class SourceService implements Console {
     _publish();
     while (true) {
       if (_cancelled) throw const CalibrationFailure('已取消');
+      _replan();
       final now = nowUs;
       bool stable(_Peer peer) {
         final since = peer.stableSince;
-        return since != null && now - since >= _stableHoldUs && _synced(peer);
+        return since != null && now - since >= _stableHoldUs && peer.heldLatencyUs != null && _synced(peer);
       }
 
       final waiting = [for (final peer in peers) if (!stable(peer)) peer];
@@ -759,15 +916,11 @@ class SourceService implements Console {
     _channels = undo.channels;
     for (final MapEntry(key: id, value: saved) in undo.peers.entries) {
       if (_peers[id] case final peer?) {
-        peer
-          ..baseOffsetUs = saved.base
-          ..gaps = saved.gaps;
+        peer.endpoints = {for (final MapEntry(:key, :value) in saved.entries) key: value.copy()};
       }
     }
-    _setLocalDelay(undo.localDelayUs);
     _saveCalibration();
-    // 快照本身合法，只在其后调过对齐频段而出现负偏移时修正
-    _normalize(minimize: false);
+    _replan();
     _syncChannelDelays();
     _calibration = const CalibrationView(message: '已撤销本次校准');
   }
@@ -788,6 +941,7 @@ class SourceService implements Console {
   }
 
   void _doPublish() {
+    if (!_planFrozen) _replan();
     final status = _status;
     final receiving = status?.receiverIds.toSet() ?? const {};
     final others = _peers.values.toList()
@@ -795,14 +949,16 @@ class SourceService implements Console {
         if ((a.connection == null) != (b.connection == null)) return a.connection == null ? 1 : -1;
         return a.name.compareTo(b.name);
       });
-    final available = _localGaps.isNotEmpty || _peers.values.any((p) => p.gaps.isNotEmpty);
+    BandGaps peerGaps(_Peer peer) => peer.currentEndpoint?.gaps ?? const {};
+    final available = _localGaps.isNotEmpty || _peers.values.any((p) => peerGaps(p).isNotEmpty);
     final channels = _channelViews();
     final state = ConsoleState(
       sourceId: selfId,
       source: SourceView(
         running: status?.running ?? false,
-        latencyUs: _latencyUs,
-        localDelayUs: _localDelayUs,
+        networkBufferUs: _networkBufferUs,
+        totalLatencyUs: _plan.totalUs,
+        localDelayUs: _plan.localDelayUs,
         error: _error,
         sessions: [
           for (final s in status?.sessions ?? const <CapturedSession>[])
@@ -829,7 +985,8 @@ class SourceService implements Console {
           online: true,
           receive: false,
           receiving: false,
-          offsetUs: 0,
+          trimUs: null,
+          calibrated: false,
           volume: VolumeSetting.initial,
           actualVolume: _volume,
           stats: null,
@@ -843,7 +1000,8 @@ class SourceService implements Console {
             online: peer.connection != null,
             receive: peer.receive,
             receiving: peer.connection != null && receiving.contains(peer.receiverId),
-            offsetUs: _effectiveOffset(peer),
+            trimUs: peer.endpointKey == null ? null : (peer.currentEndpoint?.trimUs ?? 0),
+            calibrated: peer.currentEndpoint?.calibrated ?? false,
             volume: peer.volume,
             actualVolume: peer.actualVolume,
             stats: peer.stats,
@@ -858,7 +1016,7 @@ class SourceService implements Console {
         notes: [
           if (available) '本机：${_gapsNote(_localGaps)}',
           for (final peer in others)
-            if (peer.gaps.isNotEmpty) '${peer.name}：${bandNote(peer.gaps, _localGaps)}',
+            if (peerGaps(peer) case final gaps when gaps.isNotEmpty) '${peer.name}：${bandNote(gaps, _localGaps)}',
         ],
       ),
       sentAtUs: nowUs,

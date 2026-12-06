@@ -283,11 +283,19 @@ class ConsoleClient implements Console {
   }
 
   void _onStats(ReceiverStats stats) {
+    final previous = _stats;
     _stats = stats;
-    if (_receiverOn != true || stats.running || _busy || nowUs - _startedAt < _startGraceUs) return;
-    // 接收意外停止：按未接收回报，由音源按接收开关重发恢复
-    _clearReceiver();
-    _report();
+    if (_receiverOn == true && !stats.running && !_busy && nowUs - _startedAt >= _startGraceUs) {
+      // 接收意外停止：按未接收回报，由音源按接收开关重发恢复
+      _clearReceiver();
+      _report();
+      return;
+    }
+    final endpointChanged = stats.outputEndpoint != (previous?.outputEndpoint ?? '');
+    final latencyReady = previous?.outputLatencyUs == null && stats.outputLatencyUs != null;
+    if (_receiverOn == true && (endpointChanged || latencyReady)) {
+      _report();
+    }
   }
 
   void _sendReceiveOff() => command(Command.receive, {'id': selfId, 'on': false});

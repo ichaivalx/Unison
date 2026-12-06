@@ -62,8 +62,10 @@ internal object NativeRuntime {
                     val stats = JSONObject(ReceiverEngine.statsJson())
                     val id = stats.optInt("outputDeviceId")
                     val manager = context.getSystemService(AudioManager::class.java)
-                    val name = manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).firstOrNull { it.id == id }?.productName?.toString().orEmpty()
+                    val device = manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).firstOrNull { it.id == id }
+                    val name = device?.productName?.toString().orEmpty()
                     stats.put("outputDevice", name)
+                    stats.put("outputEndpoint", if (device == null) "" else "${device.type}:$name")
                     emit("receiver", stats)
                     val volume = volume()
                     if (volume != lastVolume) { lastVolume = volume; emit("volume", volume) }

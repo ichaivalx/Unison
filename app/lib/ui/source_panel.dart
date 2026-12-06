@@ -9,7 +9,7 @@ import 'dial.dart';
 import 'panels.dart';
 import 'theme.dart';
 
-/// 音源：哪台设备是音源、启停，以及属于音源的目标延迟、本机延迟与校准，合成一整块面板（宽布局）。
+/// 音源：哪台设备是音源、启停，以及属于音源的网络缓冲、延迟读数与校准，合成一整块面板（宽布局）。
 /// 窄布局拆成置顶的 [SourceBar] 与下沉的 [SourceSettingsPanel]
 class SourcePanel extends StatelessWidget {
   const SourcePanel({super.key, required this.console, required this.state});
@@ -155,16 +155,15 @@ class _SourceHeader extends StatelessWidget {
   }
 }
 
-/// 目标延迟、本机延迟与校准入口
+/// 网络缓冲、延迟读数与校准入口
 class _SourceSettings extends StatelessWidget {
   const _SourceSettings({required this.console, required this.state});
 
   final Console console;
   final ConsoleState state;
 
-  /// 目标延迟每格 1ms，本机延迟每格 0.5ms
-  static const _latencyStep = 1000;
-  static const _delayStep = 500;
+  /// 网络缓冲每格 1ms
+  static const _bufferStep = 1000;
 
   @override
   Widget build(BuildContext context) {
@@ -177,27 +176,38 @@ class _SourceSettings extends StatelessWidget {
         Text('音源设置', style: context.texts.titleSmall?.copyWith(fontWeight: FontWeight.w600)),
         const SizedBox(height: 12),
         DialField(
-          label: '目标延迟',
-          value: (source.latencyUs / _latencyStep).round(),
+          label: '网络缓冲',
+          value: (source.networkBufferUs / _bufferStep).round(),
           min: 0,
           enabled: !calibrating && reachable,
           format: (v) => '$v ms',
-          onChanged: (v) => console.command(Command.latency, {'us': v * _latencyStep}),
+          onChanged: (v) => console.command(Command.networkBuffer, {'us': v * _bufferStep}),
         ),
         const SizedBox(height: 14),
-        DialField(
-          label: '本机延迟',
-          value: (source.localDelayUs / _delayStep).round(),
-          min: 0,
-          enabled: !calibrating && reachable,
-          format: (v) => formatMs(v * _delayStep),
-          onChanged: (v) => console.command(Command.localDelay, {'us': v * _delayStep}),
-        ),
+        _LatencyRow(label: '总延迟', value: formatMs(source.totalLatencyUs)),
+        const SizedBox(height: 8),
+        _LatencyRow(label: '本机延迟', value: formatMs(source.localDelayUs)),
         const SizedBox(height: Grid.gap),
         _CalibrationEntry(console: console, state: state),
       ],
     );
   }
+}
+
+class _LatencyRow extends StatelessWidget {
+  const _LatencyRow({required this.label, required this.value});
+
+  final String label;
+  final String value;
+
+  @override
+  Widget build(BuildContext context) => Row(
+    children: [
+      Text(label, style: context.texts.labelLarge?.copyWith(color: context.colors.onSurfaceVariant)),
+      const Spacer(),
+      Text(value, style: context.texts.titleSmall?.copyWith(fontFeatures: tabular, fontWeight: FontWeight.w600)),
+    ],
+  );
 }
 
 class _CalibrationEntry extends StatelessWidget {

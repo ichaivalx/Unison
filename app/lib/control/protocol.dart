@@ -13,7 +13,7 @@ abstract final class Protocol {
   static const app = 'unison';
 
   /// 控制协议版本，两端不同时不建立连接
-  static const version = 2;
+  static const version = 3;
 
   static String encode(Map<String, Object?> message) => jsonEncode(message);
 
@@ -71,9 +71,8 @@ abstract final class Command {
   static const media = 'media';
   static const seek = 'seek';
   static const source = 'source';
-  static const latency = 'latency';
-  static const localDelay = 'localDelay';
-  static const offset = 'offset';
+  static const networkBuffer = 'networkBuffer';
+  static const trim = 'trim';
   static const volume = 'volume';
   static const volumeMode = 'volumeMode';
   static const receive = 'receive';

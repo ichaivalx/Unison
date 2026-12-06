@@ -25,6 +25,8 @@ class ReceiverStats {
     required this.speedPpm,
     required this.realTimestamp,
     required this.outputDevice,
+    required this.outputEndpoint,
+    required this.outputLatencyUs,
   });
 
   final bool running;
@@ -43,6 +45,12 @@ class ReceiverStats {
 
   /// 实际输出设备名
   final String outputDevice;
+
+  /// 当前系统输出端标识；未打开输出时为空串
+  final String outputEndpoint;
+
+  /// 平滑后的系统输出延迟（微秒）；尚无渲染样本时为 null
+  final int? outputLatencyUs;
 }
 
 /// Windows 播放设备；保存 id，name 仅用于显示。
@@ -252,7 +260,9 @@ abstract final class UnisonNative {
     rttUs: (e['rttUs'] as num?)?.round() ?? 0, lostPackets: (e['lostPackets'] as num?)?.toInt() ?? 0,
     latePackets: (e['latePackets'] as num?)?.toInt() ?? 0, xruns: (e['xruns'] as num?)?.toInt() ?? 0,
     speedPpm: (e['speedPpm'] as num?)?.toDouble() ?? 0, realTimestamp: e['realTimestamp'] == true,
-    outputDevice: e['outputDevice'] as String? ?? ''));
+    outputDevice: e['outputDevice'] as String? ?? '',
+    outputEndpoint: e['outputEndpoint'] as String? ?? '',
+    outputLatencyUs: (e['outputLatencyUs'] as num?)?.round()));
   static Future<List<OutputDevice>> outputDevices() async => (await _call<List<Object?>>('outputDevices'))
       .map((e) { final value = e as Map; return OutputDevice(id: value['id'] as String, name: value['name'] as String); }).toList();
   /// null 跟随系统默认；指定设备离线时临时使用默认设备，重连后自动切回。

@@ -8,15 +8,16 @@ List<BandMeasurement> _m(int? mid, {int? bass}) => [
 ];
 
 void main() {
-  test('按本机最慢的通道换算各接收端的偏移与各通道的补偿', () {
+  test('按开始时的网络缓冲、偏移与本机延迟换算各接收端的额外延迟与本机通道延迟', () {
     final outcome = solveCalibration(
-      effective: {'a': 1000, 'b': 0, 'c': 0},
+      networkBufferUs: 30000,
+      offsets: {'a': 120000, 'b': 115000, 'c': 0},
       localDelayUs: 2000,
       local: {'DEEP_BUFFER': _m(150000, bass: 153000), 'PRIMARY|FAST': _m(60000, bass: 64000), 'DIRECT': _m(null)},
-      receivers: {'a': _m(148000, bass: 152000), 'b': _m(152000), 'c': _m(null)},
+      receivers: {'a': _m(155000, bass: 159000), 'b': _m(143000), 'c': _m(null)},
     );
-    // 以大缓冲（150000）对齐：a：1000 + 150000 − 148000；b：0 + 150000 − 152000
-    expect(outcome.baseOffsets, {'a': 3000, 'b': -2000});
+    // a: 155000 − 30000 − 120000 = 5000；b: 143000 − 30000 − 115000 = -2000
+    expect(outcome.extraUs, {'a': 5000, 'b': -2000});
     expect(outcome.missing, {'c'});
     expect(outcome.unmeasured, {'DIRECT'});
     expect(outcome.channels['DEEP_BUFFER']!.midUs, 148000);
@@ -40,24 +41,42 @@ void main() {
     expect(channelDelays(channels, 0)['FAST'], 1000);
   });
 
-  test('偏移为负时推迟本机，都为正时先减少本机延迟，含未参与的设备', () {
-    expect(normalizationShift(0, [3000, -2000, 500]), 2000);
-    expect(normalizationShift(3000, [5000, 2000]), -2000);
-    expect(normalizationShift(1000, [5000, 2000]), -1000);
-    expect(normalizationShift(1000, [0, 2000]), 0);
-    expect(normalizationShift(1000, []), 0);
+  test('排程：本机最慢时本机延迟为 0', () {
+    final plan = planTiming(
+      networkBufferUs: 30000,
+      localLatencyUs: 150000,
+      receivers: {'a': (outputLatencyUs: 40000, alignUs: 10000)},
+    );
+    expect(plan.totalUs, 150000);
+    expect(plan.localDelayUs, 0);
+    expect(plan.offsets, {'a': 110000});
   });
 
-  test('连续按增量调早偏移，本机延迟按实际调节量增加', () {
-    var localDelay = 0;
-    final offsets = {'a': 0, 'b': 2000};
-    for (var i = 0; i < 3; i++) {
-      offsets['a'] = offsets['a']! - 500;
-      final shift = normalizationShift(localDelay, offsets.values);
-      localDelay += shift;
-      offsets.updateAll((_, offset) => offset + shift);
-    }
-    expect(localDelay, 1500);
-    expect(offsets, {'a': 0, 'b': 3500});
+  test('排程：某接收端最慢时推高总延迟与本机延迟', () {
+    final plan = planTiming(
+      networkBufferUs: 30000,
+      localLatencyUs: 148000,
+      receivers: {
+        'a': (outputLatencyUs: 40000, alignUs: 5000),
+        'bt': (outputLatencyUs: 271000, alignUs: 120000),
+      },
+    );
+    expect(plan.totalUs, 421000);
+    expect(plan.localDelayUs, 273000);
+    expect(plan.offsets, {'a': 386000, 'bt': 271000});
+  });
+
+  test('排程：含未知输出延迟的参与者时不推高总延迟，仍按同一公式计算偏移', () {
+    final plan = planTiming(
+      networkBufferUs: 30000,
+      localLatencyUs: 100000,
+      receivers: {
+        'known': (outputLatencyUs: 80000, alignUs: 20000),
+        'unknown': (outputLatencyUs: null, alignUs: 50000),
+      },
+    );
+    expect(plan.totalUs, 130000);
+    expect(plan.localDelayUs, 30000);
+    expect(plan.offsets, {'known': 80000, 'unknown': 50000});
   });
 }

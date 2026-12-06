@@ -68,7 +68,7 @@ class _CalibrationSheetState extends State<_CalibrationSheet> {
           ),
           const SizedBox(height: 12),
           if (stage == CalibrationStage.idle) ...[
-            Text('音源设备用麦克风录下各设备依次发出的测试音，自动设置本机延迟、本机各输出通道的补偿与各接收端的偏移。期间暂停转发音频，请保持安静。', style: hint),
+            Text('音源设备用麦克风录下各设备依次发出的测试音，自动设置本机延迟、本机各输出通道的补偿与各接收端当前输出的额外延迟（按输出分别保存）。期间暂停转发音频，请保持安静。', style: hint),
             if (calibration.message case final message?) ...[
               const SizedBox(height: 8),
               Text(message, style: texts.bodyMedium),
@@ -177,7 +177,7 @@ class _CalibrationSheetState extends State<_CalibrationSheet> {
         ),
         const SizedBox(height: 4),
         Text(
-          band.available ? '低音没对齐时往「低频」调，人声、高音没对齐时往「中高频」调；手动微调的偏移保留' : '尚无低频的实测数据，校准后可用',
+          band.available ? '低音没对齐时往「低频」调，人声、高音没对齐时往「中高频」调；手动微调保留' : '尚无低频的实测数据，校准后可用',
           style: hint,
         ),
         const SizedBox(height: 6),

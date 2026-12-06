@@ -238,9 +238,10 @@ class ChannelStrip extends StatelessWidget {
                 child: device.isSource
                     ? _Readout(label: '本机延迟', value: formatMs(source.localDelayUs))
                     : _OffsetControl(
-                        offsetUs: device.offsetUs,
-                        enabled: !calibrating && device.online,
-                        onSteps: (steps) => _command(Command.offset, {'deltaUs': steps * _offsetStep}),
+                        trimUs: device.trimUs,
+                        uncalibrated: device.receiving && !device.calibrated,
+                        enabled: !calibrating && device.online && device.trimUs != null,
+                        onSteps: (steps) => _command(Command.trim, {'deltaUs': steps * _offsetStep}),
                       ),
               ),
               if (blackoutRow)
@@ -357,13 +358,19 @@ class _Readout extends StatelessWidget {
   );
 }
 
-/// 偏移：读数两侧的按钮每次 0.5ms，下方拨轮拖动或滚轮逐格调节
+/// 微调：读数两侧的按钮每次 0.5ms，下方拨轮拖动或滚轮逐格调节
 class _OffsetControl extends StatelessWidget {
-  const _OffsetControl({required this.offsetUs, required this.enabled, required this.onSteps});
+  const _OffsetControl({
+    required this.trimUs,
+    required this.uncalibrated,
+    required this.enabled,
+    required this.onSteps,
+  });
 
   static const height = 82.0;
 
-  final int offsetUs;
+  final int? trimUs;
+  final bool uncalibrated;
   final bool enabled;
   final ValueChanged<int> onSteps;
 
@@ -371,13 +378,15 @@ class _OffsetControl extends StatelessWidget {
   Widget build(BuildContext context) {
     final colors = context.colors;
     final texts = context.texts;
+    final active = enabled && trimUs != null;
+    final labelStyle = texts.labelSmall?.copyWith(color: colors.onSurfaceVariant);
     Widget step(IconData icon, String tooltip, int steps) => SizedBox.square(
       dimension: 30,
       child: IconButton(
         padding: EdgeInsets.zero,
         iconSize: 18,
         tooltip: tooltip,
-        onPressed: enabled ? () => onSteps(steps) : null,
+        onPressed: active ? () => onSteps(steps) : null,
         icon: Icon(icon),
       ),
     );
@@ -386,7 +395,15 @@ class _OffsetControl extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Text('偏移', style: texts.labelSmall?.copyWith(color: colors.onSurfaceVariant)),
+          Row(
+            children: [
+              Text('微调', style: labelStyle),
+              if (uncalibrated) ...[
+                const Spacer(),
+                Text('未校准', style: labelStyle),
+              ],
+            ],
+          ),
           Row(
             children: [
               step(Icons.remove_rounded, '提早 0.5 ms', -1),
@@ -394,7 +411,10 @@ class _OffsetControl extends StatelessWidget {
                 child: FittedBox(
                   fit: BoxFit.scaleDown,
                   child: Text(
-                    formatOffset(offsetUs),
+                    switch (trimUs) {
+                      null => '—',
+                      final us => formatOffset(us),
+                    },
                     maxLines: 1,
                     style: texts.labelLarge?.copyWith(fontFeatures: tabular, fontWeight: FontWeight.w600),
                   ),
@@ -405,10 +425,10 @@ class _OffsetControl extends StatelessWidget {
           ),
           const SizedBox(height: 2),
           IgnorePointer(
-            ignoring: !enabled,
+            ignoring: !active,
             child: Opacity(
-              opacity: enabled ? 1 : 0.35,
-              child: TickDial(index: (offsetUs / 500).round(), onSteps: onSteps, height: 30),
+              opacity: active ? 1 : 0.35,
+              child: TickDial(index: ((trimUs ?? 0) / 500).round(), onSteps: onSteps, height: 30),
             ),
           ),
         ],

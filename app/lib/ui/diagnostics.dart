@@ -29,6 +29,7 @@ class _DiagnosticsState extends State<Diagnostics> {
     '速率 ${s.speedPpm >= 0 ? '+' : ''}${s.speedPpm.toStringAsFixed(1)} ppm',
     '时钟 ${s.clockReady ? '就绪' : '同步中'}',
     '时间戳 ${s.realTimestamp ? '实测' : '推算'}',
+    if (s.outputLatencyUs case final latency?) '输出延迟 ${formatMs(latency)}',
     if (s.outputDevice.isNotEmpty) '输出 ${s.outputDevice}',
   ].join('   ');
 
@@ -79,7 +80,8 @@ class _DiagnosticsState extends State<Diagnostics> {
                         Text(
                           [
                             '音源 ${source.running ? '运行中' : '已停止'}',
-                            '目标延迟 ${formatMs(source.latencyUs)}',
+                            '网络缓冲 ${formatMs(source.networkBufferUs)}',
+                            '总延迟 ${formatMs(source.totalLatencyUs)}',
                             '本机延迟 ${formatMs(source.localDelayUs)}',
                             if (source.sessions.isEmpty && source.uncaptured.isEmpty) '采集 无',
                           ].join('   '),
@@ -113,7 +115,7 @@ class _DiagnosticsState extends State<Diagnostics> {
                                   ),
                                   TextSpan(
                                     text: [
-                                      '偏移 ${formatOffset(device.offsetUs)}',
+                                      if (device.trimUs case final trim?) '微调 ${formatOffset(trim)}' else '微调 —',
                                       if (device.stats case final stats?) _stats(stats) else '无统计',
                                     ].join('   '),
                                   ),
