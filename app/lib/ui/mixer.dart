@@ -387,7 +387,11 @@ class _OffsetControl extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Text('微调', style: texts.labelSmall?.copyWith(color: colors.onSurfaceVariant)),
+          Text(
+            '微调',
+            textAlign: TextAlign.center,
+            style: texts.labelSmall?.copyWith(color: colors.onSurfaceVariant),
+          ),
           Row(
             children: [
               step(Icons.remove_rounded, '提早 0.5 ms', -1),
