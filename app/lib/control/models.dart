@@ -133,7 +133,6 @@ class DeviceView {
     required this.receive,
     required this.receiving,
     required this.trimUs,
-    required this.calibrated,
     required this.volume,
     required this.actualVolume,
     required this.stats,
@@ -156,9 +155,6 @@ class DeviceView {
 
   /// 当前出声端的手动微调（正值更晚发声）；当前无出声端时为 null
   final int? trimUs;
-
-  /// 当前出声端是否已校准
-  final bool calibrated;
   final VolumeSetting volume;
   final double? actualVolume;
   final ReceiverStats? stats;
@@ -175,7 +171,6 @@ class DeviceView {
     'receive': receive,
     'receiving': receiving,
     'trimUs': trimUs,
-    'calibrated': calibrated,
     'volume': volume.toJson(),
     'actualVolume': actualVolume,
     'stats': stats == null ? null : statsToJson(stats!),
@@ -191,7 +186,6 @@ class DeviceView {
     receive: json['receive'] == true,
     receiving: json['receiving'] == true,
     trimUs: (json['trimUs'] as num?)?.toInt(),
-    calibrated: json['calibrated'] == true,
     volume: VolumeSetting.fromJson(json['volume']),
     actualVolume: (json['actualVolume'] as num?)?.toDouble(),
     stats: statsFromJson(json['stats']),

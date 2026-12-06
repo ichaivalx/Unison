@@ -239,7 +239,6 @@ class ChannelStrip extends StatelessWidget {
                     ? _Readout(label: '本机延迟', value: formatMs(source.localDelayUs))
                     : _OffsetControl(
                         trimUs: device.trimUs,
-                        uncalibrated: device.receiving && !device.calibrated,
                         enabled: !calibrating && device.online && device.trimUs != null,
                         onSteps: (steps) => _command(Command.trim, {'deltaUs': steps * _offsetStep}),
                       ),
@@ -360,17 +359,11 @@ class _Readout extends StatelessWidget {
 
 /// 微调：读数两侧的按钮每次 0.5ms，下方拨轮拖动或滚轮逐格调节
 class _OffsetControl extends StatelessWidget {
-  const _OffsetControl({
-    required this.trimUs,
-    required this.uncalibrated,
-    required this.enabled,
-    required this.onSteps,
-  });
+  const _OffsetControl({required this.trimUs, required this.enabled, required this.onSteps});
 
   static const height = 82.0;
 
   final int? trimUs;
-  final bool uncalibrated;
   final bool enabled;
   final ValueChanged<int> onSteps;
 
@@ -379,7 +372,6 @@ class _OffsetControl extends StatelessWidget {
     final colors = context.colors;
     final texts = context.texts;
     final active = enabled && trimUs != null;
-    final labelStyle = texts.labelSmall?.copyWith(color: colors.onSurfaceVariant);
     Widget step(IconData icon, String tooltip, int steps) => SizedBox.square(
       dimension: 30,
       child: IconButton(
@@ -395,15 +387,7 @@ class _OffsetControl extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Row(
-            children: [
-              Text('微调', style: labelStyle),
-              if (uncalibrated) ...[
-                const Spacer(),
-                Text('未校准', style: labelStyle),
-              ],
-            ],
-          ),
+          Text('微调', style: texts.labelSmall?.copyWith(color: colors.onSurfaceVariant)),
           Row(
             children: [
               step(Icons.remove_rounded, '提早 0.5 ms', -1),

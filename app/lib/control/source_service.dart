@@ -21,7 +21,6 @@ class _Endpoint {
     this.extraUs = 0,
     this.trimUs = 0,
     BandGaps? gaps,
-    this.calibrated = false,
   }) : gaps = gaps ?? {};
 
   String name;
@@ -32,14 +31,12 @@ class _Endpoint {
   /// 手动微调，正值更晚出声；校准该出声端时清零
   int trimUs;
   BandGaps gaps;
-  bool calibrated;
 
   _Endpoint copy() => _Endpoint(
     name: name,
     extraUs: extraUs,
     trimUs: trimUs,
     gaps: Map.of(gaps),
-    calibrated: calibrated,
   );
 
   Map<String, Object?> toJson() => {
@@ -47,7 +44,6 @@ class _Endpoint {
     'extraUs': extraUs,
     'trimUs': trimUs,
     'gaps': gapsToJson(gaps),
-    'calibrated': calibrated,
   };
 
   static _Endpoint fromJson(Map json) => _Endpoint(
@@ -55,7 +51,6 @@ class _Endpoint {
     extraUs: (json['extraUs'] as num?)?.toInt() ?? 0,
     trimUs: (json['trimUs'] as num?)?.toInt() ?? 0,
     gaps: gapsFromJson(json['gaps']),
-    calibrated: json['calibrated'] == true,
   );
 }
 
@@ -801,7 +796,6 @@ class SourceService implements Console {
           extraUs: extra,
           trimUs: 0,
           gaps: outcome.gaps[peer.id],
-          calibrated: true,
         );
       }
       _saveCalibration();
@@ -999,7 +993,6 @@ class SourceService implements Console {
           receive: false,
           receiving: false,
           trimUs: null,
-          calibrated: false,
           volume: VolumeSetting.initial,
           actualVolume: _volume,
           stats: null,
@@ -1014,7 +1007,6 @@ class SourceService implements Console {
             receive: peer.receive,
             receiving: peer.connection != null && receiving.contains(peer.receiverId),
             trimUs: peer.endpointKey == null ? null : (peer.currentEndpoint?.trimUs ?? 0),
-            calibrated: peer.currentEndpoint?.calibrated ?? false,
             volume: peer.volume,
             actualVolume: peer.actualVolume,
             stats: peer.stats,
