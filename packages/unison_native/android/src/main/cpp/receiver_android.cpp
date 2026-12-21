@@ -155,8 +155,8 @@ private:
         outputDeviceId.store(device);
     }
 
-    // 启动备好的流，开始一轮输出；返回是否启动成功。此前在这个出声设备上测过输出延迟时，本轮从首次回调起
-    // 按该延迟推算发声时刻，不再静音等待，见到本轮实测时间戳后改用实测；否则静音等待实测时间戳。
+    // 启动备好的流，开始一轮输出；返回是否启动成功。此前在这个出声设备上测过延迟时，本轮从首次回调起按启动
+    // 延迟推算发声时刻，不再静音等待，见到本轮实测时间戳后改用实测；否则静音等待实测时间戳。
     bool startRun() {
         const bool warm = haveMeasuredLatency.load();
         {
@@ -164,13 +164,13 @@ private:
             stampValid = false;
             ++run;
             warmRun = warm;
-            warmLatencyUs = measuredLatencyUs.load();
+            warmStartupUs = startupLatencyUs.load();
         }
         if (warm) receiver.resumeOutput();
         else receiver.resetOutputTiming();
         runStartedAtUs.store(unison::monotonicUs());
-        UNISON_TRACE("resume t=%lld warm=%d latencyUs=%.0f", static_cast<long long>(runStartedAtUs.load()),  // 临时
-            warm ? 1 : 0, measuredLatencyUs.load());
+        UNISON_TRACE("resume t=%lld warm=%d latencyUs=%.0f startupUs=%.0f", static_cast<long long>(runStartedAtUs.load()),  // 临时
+            warm ? 1 : 0, measuredLatencyUs.load(), startupLatencyUs.load());
         if (AAudioStream_requestStart(stream) == AAUDIO_OK) return true;
         closeStream();
         return false;
@@ -196,18 +196,23 @@ private:
     AAudioStream* stream = nullptr;
     // 仅管理线程使用：已测输出延迟所属的出声设备
     int latencyDeviceId = 0;
-    // 以下由 timestampMutex 保护：最近的实测时间戳及其是否有效，本轮的序号、是否可按历史延迟推算及该延迟
+    // 以下由 timestampMutex 保护：最近的实测时间戳及其是否有效，本轮的序号、是否可按历史延迟推算及所用启动延迟
     bool stampValid = false;
     int64_t stampFrame = 0, stampTimeNs = 0;
     uint64_t run = 0;
     bool warmRun = false;
-    double warmLatencyUs = 0;
-    // 按实测时间戳平滑的输出延迟，跨轮保留；开始接收或换出声设备时清空
+    double warmStartupUs = 0;
+    // 按实测时间戳平滑的输出延迟（上报给音源），以及启动延迟：每轮首次回调到其所写首帧发声的时间。新流首次回调
+    // 时缓冲是空的，首帧要等链路起来再经过固定管线才发声，与含缓冲排队的稳态输出延迟不同，热启动按它建锚点。
+    // 两者在同一次回调里由实测确立，跨轮保留；开始接收或换出声设备时一同作废
     std::atomic<bool> haveMeasuredLatency{false};
-    std::atomic<double> measuredLatencyUs{0};
-    // 仅回调使用：推算锚点所属的轮次，及锚点的写入帧位置与其发声时刻
+    std::atomic<double> measuredLatencyUs{0}, startupLatencyUs{0};
+    // 仅回调使用：推算锚点所属的轮次，及锚点的写入帧位置与其发声时刻；本轮首次回调的轮次、时刻与写入帧位置，
+    // 及已据实测更新启动延迟的轮次
     uint64_t anchorRun = 0;
     int64_t anchorFrames = 0, anchorUs = 0;
+    uint64_t firstCallbackRun = 0, startupRun = 0;
+    int64_t firstCallbackUs = 0, firstCallbackFrames = 0;
     // 临时：验证日志的状态
     bool traceNeeded = false;
     uint64_t traceStampRun = 0, traceCallbackRun = 0, traceAudioRun = 0, traceAnchorRun = 0, traceStartedRun = 0;
@@ -222,7 +227,7 @@ private:
         bool real, warm;
         int64_t stampFrame, stampTimeNs;
         uint64_t run;
-        double warmLatencyUs;
+        double warmStartupUs;
         {
             std::lock_guard<std::mutex> lock(self.timestampMutex);
             real = self.stampValid && now - self.stampTimeNs / 1000 < 100'000;
@@ -230,7 +235,12 @@ private:
             stampTimeNs = self.stampTimeNs;
             run = self.run;
             warm = self.warmRun;
-            warmLatencyUs = self.warmLatencyUs;
+            warmStartupUs = self.warmStartupUs;
+        }
+        if (self.firstCallbackRun != run) {
+            self.firstCallbackRun = run;
+            self.firstCallbackUs = now;
+            self.firstCallbackFrames = written;
         }
         if (self.traceCallbackRun != run) {  // 临时
             self.traceCallbackRun = run;
@@ -246,6 +256,14 @@ private:
                 UNISON_TRACE("anchor t=%lld run=%llu errorUs=%lld", static_cast<long long>(now),
                     static_cast<unsigned long long>(run), static_cast<long long>(firstFrameUs - predicted));
             }
+            if (self.startupRun != run) {
+                // 本轮首个实测：回推本轮首次回调所写首帧的发声时刻，得出本轮启动延迟，按轮平滑
+                self.startupRun = run;
+                const double startup = static_cast<double>(stampTimeNs / 1000 - self.firstCallbackUs) +
+                    (self.firstCallbackFrames - stampFrame) * 1e6 / rate;
+                const double previous = self.startupLatencyUs.load();
+                self.startupLatencyUs.store(self.haveMeasuredLatency.load() ? previous + 0.25 * (startup - previous) : startup);
+            }
             self.anchorRun = run;
             self.anchorFrames = written;
             self.anchorUs = firstFrameUs;
@@ -257,11 +275,11 @@ private:
             self.haveMeasuredLatency.store(true);
         } else if (self.anchorRun == run || warm) {
             // 本轮暂时没有实测值：从最近的锚点按写入帧数推算，不计入输出延迟。可按历史延迟推算的轮次，首次回调
-            // 以历史输出延迟建立锚点；本轮见过实测值后锚点随实测更新。
+            // 以历史启动延迟建立锚点；本轮见过实测值后锚点随实测更新。
             if (self.anchorRun != run) {
                 self.anchorRun = run;
                 self.anchorFrames = written;
-                self.anchorUs = now + static_cast<int64_t>(warmLatencyUs);
+                self.anchorUs = now + static_cast<int64_t>(warmStartupUs);
             }
             firstFrameUs = self.anchorUs + static_cast<int64_t>((written - self.anchorFrames) * 1e6 / rate);
             measured = false;
