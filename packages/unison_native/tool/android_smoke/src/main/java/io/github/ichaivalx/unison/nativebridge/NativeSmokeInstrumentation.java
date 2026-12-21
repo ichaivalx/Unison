@@ -81,6 +81,8 @@ public final class NativeSmokeInstrumentation extends Instrumentation {
             Thread.sleep(1000);
             // 已无 Activity、尚未接收时，远端启用也必须复用同一个前台服务。
             await(call("startReceiver", new Class<?>[]{String.class}, args.getString("sourceHost", "192.168.50.55")));
+            // 没有内容时输出会停流；强制输出以检查后台持续写入。
+            engineClass.getMethod("setForceOutput", boolean.class).invoke(engine, true);
             long deadline = System.nanoTime() + 5_000_000_000L;
             JSONObject receiving;
             do { Thread.sleep(100); receiving = stats(); } while (!receiving.optBoolean("clockReady") && System.nanoTime() < deadline);

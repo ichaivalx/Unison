@@ -5,7 +5,8 @@ object ReceiverEngine {
     external fun start(sourceHost: String): Boolean
     external fun stop()
     external fun setOffsetUs(us: Long)
-    external fun setKeepAwake(on: Boolean)
+    external fun setKeepAwakeIntervalSec(seconds: Int)
+    external fun setForceOutput(on: Boolean)
     external fun statsJson(): String
     external fun routeChanged()
     external fun receiverId(): Long

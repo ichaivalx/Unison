@@ -27,6 +27,7 @@ class ReceiverStats {
     required this.outputDevice,
     required this.outputEndpoint,
     required this.outputLatencyUs,
+    required this.outputRendering,
   });
 
   final bool running;
@@ -51,6 +52,9 @@ class ReceiverStats {
 
   /// 平滑后的系统输出延迟（微秒）；尚无渲染样本时为 null
   final int? outputLatencyUs;
+
+  /// 输出正在实际渲染（近期有输出回调）；Android 没有内容时停流，此时为 false
+  final bool outputRendering;
 }
 
 /// Windows 播放设备；保存 id，name 仅用于显示。
@@ -254,8 +258,11 @@ abstract final class UnisonNative {
   static Future<void> startReceiver({required String sourceHost}) => _call<void>('startReceiver', {'sourceHost': sourceHost});
   static Future<void> stopReceiver() => _call<void>('stopReceiver');
   static Future<void> setReceiverOffsetUs(int offsetUs) => _call<void>('setReceiverOffsetUs', offsetUs);
-  /// 接收端在输出静音时混入听不见的低频信号，防止音箱自动关机；每次开始接收后为关。
-  static Future<void> setReceiverKeepAwake(bool on) => _call<void>('setReceiverKeepAwake', on);
+  /// 音箱保活：接收端没有有效信号满 [intervalSec] 秒后播放几秒听不见的低频信号，防止音箱自动关机；
+  /// 0 为关。每次开始接收后为关。
+  static Future<void> setReceiverKeepAwake(int intervalSec) => _call<void>('setReceiverKeepAwake', intervalSec);
+  /// 接收端始终保持输出（校准期间）；每次开始接收后为关。
+  static Future<void> setReceiverForceOutput(bool on) => _call<void>('setReceiverForceOutput', on);
   static Stream<ReceiverStats> get receiverStats => _stream('receiver').map((dynamic e) => ReceiverStats(
     running: e['running'] == true, sourceHost: (e['sourceHost'] as String?)?.isEmpty == true ? null : e['sourceHost'] as String?, clockReady: e['clockReady'] == true,
     syncErrorUs: (e['syncErrorUs'] as num?)?.round() ?? 0, bufferUs: (e['bufferUs'] as num?)?.round() ?? 0,
@@ -264,7 +271,8 @@ abstract final class UnisonNative {
     speedPpm: (e['speedPpm'] as num?)?.toDouble() ?? 0, realTimestamp: e['realTimestamp'] == true,
     outputDevice: e['outputDevice'] as String? ?? '',
     outputEndpoint: e['outputEndpoint'] as String? ?? '',
-    outputLatencyUs: (e['outputLatencyUs'] as num?)?.round()));
+    outputLatencyUs: (e['outputLatencyUs'] as num?)?.round(),
+    outputRendering: e['outputRendering'] == true));
   static Future<List<OutputDevice>> outputDevices() async => (await _call<List<Object?>>('outputDevices'))
       .map((e) { final value = e as Map; return OutputDevice(id: value['id'] as String, name: value['name'] as String); }).toList();
   /// null 跟随系统默认；指定设备离线时临时使用默认设备，重连后自动切回。

@@ -50,6 +50,8 @@ class ConsoleClient implements Console {
       _connected.value = false;
       _session++;
       _restoreBoost();
+      // 排在在途的设置之后，开启不会覆盖这次解除
+      _applying = _applying.then((_) => _releaseForceOutput());
     },
     onSource: (source) => LocalSettings.lastSource = source,
     lastSource: LocalSettings.lastSource,
@@ -68,7 +70,8 @@ class ConsoleClient implements Console {
   bool? _receiverOn = false;
   String? _receiverHost;
   int? _offsetUs;
-  bool? _keepAwake;
+  int? _keepAwakeIntervalSec;
+  bool? _forceOutput;
   double? _targetVolume;
 
   int _startedAt = 0;
@@ -234,12 +237,21 @@ class ConsoleClient implements Console {
             }
             if (stale()) return;
           }
-          if (message['keepAwake'] case final bool on when on != _keepAwake) {
+          if (message['keepAwakeIntervalSec'] case final int interval when interval != _keepAwakeIntervalSec) {
             try {
-              await UnisonNative.setReceiverKeepAwake(on);
-              if (_receiverOn == true) _keepAwake = on;
+              await UnisonNative.setReceiverKeepAwake(interval);
+              if (_receiverOn == true) _keepAwakeIntervalSec = interval;
             } catch (_) {
-              _keepAwake = null;
+              _keepAwakeIntervalSec = null;
+            }
+            if (stale()) return;
+          }
+          if (message['forceOutput'] case final bool on when on != _forceOutput) {
+            try {
+              await UnisonNative.setReceiverForceOutput(on);
+              if (_receiverOn == true) _forceOutput = on;
+            } catch (_) {
+              _forceOutput = null;
             }
             if (stale()) return;
           }
@@ -277,6 +289,17 @@ class ConsoleClient implements Console {
     _report();
   }
 
+  /// 断开后解除校准时的强制输出：不再有音源下发，否则输出一直不停
+  Future<void> _releaseForceOutput() async {
+    if (_forceOutput == false) return;
+    try {
+      await UnisonNative.setReceiverForceOutput(false);
+      _forceOutput = false;
+    } catch (_) {
+      _forceOutput = null;
+    }
+  }
+
   Future<void> _stopReceiver() async {
     try {
       await UnisonNative.stopReceiver();
@@ -290,7 +313,8 @@ class ConsoleClient implements Console {
     _receiverOn = false;
     _receiverHost = null;
     _offsetUs = null;
-    _keepAwake = null;
+    _keepAwakeIntervalSec = null;
+    _forceOutput = null;
   }
 
   void _onStats(ReceiverStats stats) {
@@ -345,7 +369,8 @@ class ConsoleClient implements Console {
       'volume': _volume,
       'receiving': _receiverOn,
       'offsetUs': _offsetUs,
-      'keepAwake': _keepAwake,
+      'keepAwakeIntervalSec': _keepAwakeIntervalSec,
+      'forceOutput': _forceOutput,
       'appliedVolume': _targetVolume,
       'blackout': Blackout.active.value,
     });

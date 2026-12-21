@@ -180,6 +180,35 @@ int main() {
     std::this_thread::sleep_for(std::chrono::milliseconds(350));
     if (queued() != 0) { std::cerr << "Expired audio remains: " << receiver.statsJson(); return 10; }
     receiver.stop();
+    auto waitUntil = [](auto condition, int64_t timeoutUs) {
+        for (const auto deadline = unison::monotonicUs() + timeoutUs; unison::monotonicUs() < deadline;) {
+            if (condition()) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        return condition();
+    };
+    auto needs = [&] { return receiver.needsOutput(); };
+    // 需要输出：最后一个包的本机播放期限过去满 1 秒后不再需要（PING/PONG 不算），新包或音源的唤醒提示立即需要。
+    drain();
+    if (!receiver.start("127.0.0.1") || subscribedId() != id) return 30;
+    synchronizeClock();
+    receiver.setOffsetUs(0);
+    if (needs()) { std::cerr << "Output needed before audio\n"; return 31; }
+    for (int round = 0; round < 2; ++round) {
+        const int64_t lastPlay = unison::monotonicUs() + 50'000;
+        put(audio.data() + 8, 3000 + round, 4); put(audio.data() + 12, lastPlay, 8); send(audio);
+        if (!waitUntil(needs, 200'000)) { std::cerr << "Audio did not need output\n"; return 32; }
+        std::this_thread::sleep_for(std::chrono::microseconds(std::max<int64_t>(0, lastPlay + 505'000 - unison::monotonicUs())));
+        if (!needs()) { std::cerr << "Output released within 1s after deadline\n"; return 33; }
+        if (!waitUntil([&] { return !needs(); }, 800'000)) { std::cerr << "Output still needed after deadline\n"; return 34; }
+    }
+    {
+        std::array<unsigned char, 8> wake{}; put(wake.data(), unison::kMagic, 4); wake[4] = 1;
+        wake[5] = static_cast<unsigned char>(unison::MsgType::Wake);
+        send(wake);
+        if (!waitUntil(needs, 200'000)) { std::cerr << "Wake did not need output\n"; return 35; }
+    }
+    receiver.stop();
     // 输出延迟：未渲染时为 null；即使未收到音频，首次 render 直接采用样本，后续按 EMA 平滑；resetOutputTiming 与 start 清空。
     drain();
     if (!receiver.start("127.0.0.1")) return 14;
@@ -199,62 +228,153 @@ int main() {
         std::cerr << "Unexpected smoothed outputLatencyUs=" << smoothedLatency << " json=" << receiver.statsJson();
         return 17;
     }
+    // 恢复入口保留已测输出延迟；按历史延迟推算的渲染不计入
+    receiver.resumeOutput();
+    if (stat("outputLatencyUs") != smoothedLatency || receiver.statsJson().find("\"outputRendering\":false") == std::string::npos) {
+        std::cerr << "resumeOutput changed outputLatencyUs or rendering: " << receiver.statsJson();
+        return 36;
+    }
+    receiver.render(output.data(), 240, 48000, unison::monotonicUs() + 900'000, false, false);
+    if (stat("outputLatencyUs") != smoothedLatency || receiver.statsJson().find("\"outputRendering\":true") == std::string::npos) {
+        std::cerr << "Estimated render changed outputLatencyUs or not rendering: " << receiver.statsJson();
+        return 37;
+    }
     receiver.resetOutputTiming();
     if (receiver.statsJson().find("\"outputLatencyUs\":null") == std::string::npos) {
         std::cerr << "Expected null outputLatencyUs after resetOutputTiming: " << receiver.statsJson();
         return 18;
     }
     receiver.stop();
-    // 音箱保活：接收运行但无时钟和音频；只推进渲染帧数，不做真实等待。
+    // 音箱保活脉冲：到期按真实时间，脉冲按渲染帧数计。
+    auto rendered = [&](int rate, double seconds, int64_t firstFrameUs = 0, int offsetUs = 0) {
+        const int frames = static_cast<int>(std::lround(seconds * rate));
+        const int chunk = rate / 100;
+        std::vector<float> out(frames * 2);
+        for (int at = 0; at < frames; at += chunk) {
+            const int64_t when = firstFrameUs ? firstFrameUs - offsetUs + static_cast<int64_t>(at * 1e6 / rate)
+                                              : unison::monotonicUs() + 20'000;
+            receiver.render(out.data() + at * 2, std::min(chunk, frames - at), rate, when, true);
+        }
+        return out;
+    };
+    auto peak = [](const std::vector<float>& samples, int rate = 1, double from = 0, double to = 1e9) {
+        float value = 0;
+        const size_t first = static_cast<size_t>(from * rate) * 2, last = std::min(samples.size(), static_cast<size_t>(to * rate) * 2);
+        for (size_t i = first; i < last; ++i) value = std::max(value, std::abs(samples[i]));
+        return value;
+    };
+    // 一次完整脉冲：20 Hz（按中段过零计）、幅度 0.032、左右相同，最后一个非零帧在 3 秒处
+    auto pulse = [&](const std::vector<float>& tone, int rate) {
+        const int frames = static_cast<int>(tone.size() / 2);
+        int firstCrossing = -1, lastCrossing = -1, crossings = 0, lastSound = -1;
+        for (int i = 0; i < frames; ++i) {
+            if (tone[i * 2] != tone[i * 2 + 1]) return false;
+            if (tone[i * 2] != 0) lastSound = i;
+            if (i > rate / 2 && i < rate * 5 / 2 && tone[(i - 1) * 2] < 0 && tone[i * 2] >= 0) {
+                if (firstCrossing < 0) firstCrossing = i;
+                lastCrossing = i;
+                ++crossings;
+            }
+        }
+        const double hz = crossings > 1 ? (crossings - 1) * static_cast<double>(rate) / (lastCrossing - firstCrossing) : 0;
+        const float level = peak(tone);
+        const double seconds = (lastSound + 1.0) / rate;
+        std::cout << "keep-awake pulse: " << rate << "Hz output, level=" << level << ", frequency=" << hz << "Hz, length=" << seconds << "s\n";
+        return std::abs(level - 0.032f) <= 0.001f && std::abs(hz - 20) <= 0.1 && seconds > 2.99 && seconds <= 3.0 + 1.0 / rate;
+    };
+    auto sleepMs = [](int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); };
     {
-        auto rendered = [&](int rate, double seconds) {
-            const int frames = static_cast<int>(std::lround(seconds * rate));
-            const int chunk = rate / 100;
-            std::vector<float> out(frames * 2);
-            for (int at = 0; at < frames; at += chunk)
-                receiver.render(out.data() + at * 2, std::min(chunk, frames - at), rate, unison::monotonicUs() + 20'000, true);
-            return out;
-        };
-        auto peak = [](const std::vector<float>& samples) {
-            float value = 0;
-            for (float sample : samples) value = std::max(value, std::abs(sample));
-            return value;
-        };
+        // 接收运行但无时钟和音频。首次开启立即到期；一段没有回调的等待后仍完整播放，结束后不再需要输出，下一周期按间隔到期。
         for (int rate : {48000, 44100}) {
             drain();
             if (!receiver.start("127.0.0.1")) return 19;
-            if (peak(rendered(rate, 3)) != 0) { std::cerr << "Standby tone while off at " << rate << "Hz\n"; return 20; }
-            receiver.setKeepAwake(true);
-            if (peak(rendered(rate, 2)) > 1e-6f) { std::cerr << "Standby tone before 2s quiet at " << rate << "Hz\n"; return 21; }
-            rendered(rate, 0.3);
-            const auto tone = rendered(rate, 1);
-            const int frames = static_cast<int>(tone.size() / 2);
-            int firstCrossing = -1, lastCrossing = -1, crossings = 0;
-            for (int i = 0; i < frames; ++i) {
-                if (tone[i * 2] != tone[i * 2 + 1]) { std::cerr << "Standby tone channels differ at " << rate << "Hz\n"; return 22; }
-                if (i && tone[(i - 1) * 2] < 0 && tone[i * 2] >= 0) {
-                    if (firstCrossing < 0) firstCrossing = i;
-                    lastCrossing = i;
-                    ++crossings;
-                }
-            }
-            const double hz = crossings > 1 ? (crossings - 1) * static_cast<double>(rate) / (lastCrossing - firstCrossing) : 0;
-            const float level = peak(tone);
-            std::cout << "standby tone: " << rate << "Hz output, level=" << level << ", frequency=" << hz << "Hz\n";
-            if (std::abs(level - 0.032f) > 0.001f || std::abs(hz - 20) > 0.1) return 23;
+            if (peak(rendered(rate, 1)) != 0 || needs()) { std::cerr << "Keep-awake while off at " << rate << "Hz\n"; return 20; }
+            receiver.setKeepAwakeIntervalSec(1);
+            if (!needs()) { std::cerr << "Keep-awake not due after enabling\n"; return 21; }
+            sleepMs(300);
+            if (!pulse(rendered(rate, 3.2), rate)) return 22;
+            if (needs()) { std::cerr << "Output needed after pulse\n"; return 23; }
+            sleepMs(1100);
+            if (!needs() || !pulse(rendered(rate, 3.2), rate)) { std::cerr << "Second pulse missing at " << rate << "Hz\n"; return 24; }
             if (rate == 48000) receiver.stop();
         }
-        // 关闭后淡出完成即为纯零；resetOutputTiming 后重新等待 2 秒。
-        receiver.setKeepAwake(false);
-        rendered(44100, 0.06);
-        if (peak(rendered(44100, 1)) != 0) { std::cerr << "Standby tone after off\n"; return 24; }
-        receiver.setKeepAwake(true);
-        if (peak(rendered(44100, 2.5)) < 0.03f) { std::cerr << "Standby tone missing after on\n"; return 25; }
+        // 恢复入口与 resetOutputTiming 不改到期时刻
+        receiver.resumeOutput();
         receiver.resetOutputTiming();
-        if (peak(rendered(44100, 2)) > 1e-6f || peak(rendered(44100, 0.5)) < 0.03f) { std::cerr << "Standby tone not restarted after resetOutputTiming\n"; return 26; }
-        // 接收停止后恒为零。
+        if (needs() || peak(rendered(44100, 0.2)) != 0) { std::cerr << "Keep-awake due moved by resume/reset\n"; return 25; }
+        sleepMs(1100);
+        if (!needs()) { std::cerr << "Keep-awake not due after resume/reset\n"; return 26; }
+        // 播放中 resetOutputTiming：脉冲作废，仍到期，重新完整播放
+        rendered(44100, 1);
+        receiver.resetOutputTiming();
+        if (!needs() || !pulse(rendered(44100, 3.2), 44100)) { std::cerr << "Pulse not restarted after resetOutputTiming\n"; return 27; }
+        // 改间隔：从上次有效信号起算
+        receiver.setKeepAwakeIntervalSec(3);
+        sleepMs(1200);
+        if (needs()) { std::cerr << "Longer interval due early\n"; return 28; }
+        receiver.setKeepAwakeIntervalSec(1);
+        if (!needs()) { std::cerr << "Shorter interval not due\n"; return 29; }
+        // 播放中关闭：淡出后为零
+        rendered(44100, 1);
+        receiver.setKeepAwakeIntervalSec(0);
+        rendered(44100, 0.06);
+        if (peak(rendered(44100, 1)) != 0 || needs()) { std::cerr << "Keep-awake after off\n"; return 38; }
+        // 重新开启从上次有效信号起算：上次已过一个间隔则立即到期；刚播完则不到期（如重连时先关后开）
+        receiver.setKeepAwakeIntervalSec(1);
+        if (!needs()) { std::cerr << "Keep-awake not due after re-enabling\n"; return 39; }
+        if (!pulse(rendered(44100, 3.2), 44100)) return 46;
+        receiver.setKeepAwakeIntervalSec(0);
+        receiver.setKeepAwakeIntervalSec(1);
+        if (needs()) { std::cerr << "Keep-awake due right after re-enabling\n"; return 47; }
+        // 接收停止后恒为零
         receiver.stop();
-        if (peak(rendered(44100, 3)) != 0) { std::cerr << "Standby tone after stop\n"; return 27; }
+        if (peak(rendered(44100, 3)) != 0) { std::cerr << "Keep-awake after stop\n"; return 40; }
+    }
+    {
+        // 超过幅度的节目打断脉冲并推迟下一次；全零的包不打断，也不推迟。
+        drain();
+        if (!receiver.start("127.0.0.1") || subscribedId() != id) return 41;
+        synchronizeClock();
+        receiver.setOffsetUs(0);
+        const int offset = static_cast<int>(std::lround(stat("clockOffsetUs")));
+        uint32_t seq = 7000;
+        // 各批的播放时刻接续上一批，空窗后序号不相邻，与音源一致
+        auto sendRun = [&](int64_t& play, int count, int16_t value) {
+            for (int i = 0; i < 480; ++i) put(audio.data() + 28 + 2 * i, static_cast<uint16_t>(value), 2);
+            for (int n = 0; n < count; ++n) {
+                put(audio.data() + 8, seq++, 4); put(audio.data() + 12, play, 8); send(audio);
+                play += 5000;
+                if (n % 16 == 15) sleepMs(2);
+            }
+            sleepMs(20);
+        };
+        receiver.setKeepAwakeIntervalSec(1);
+        int64_t play = unison::monotonicUs() + 300'000;
+        const int64_t start = play;
+        sendRun(play, 60, 0);
+        sendRun(play, 40, 8192);
+        // 100 ms 无包 + 300 ms 全零包：脉冲在播；随后 200 ms 节目；之后无包
+        const auto quiet = rendered(48000, 0.4, start - 100'000, offset);
+        rendered(48000, 0.2, start + 300'000, offset);
+        const auto after = rendered(48000, 0.3, start + 500'000, offset);
+        if (std::abs(peak(quiet, 48000, 0.15, 0.38) - 0.032f) > 0.001f) { std::cerr << "Pulse missing over zero packets\n"; return 42; }
+        if (peak(after, 48000, 0.01) != 0) { std::cerr << "Pulse not interrupted by program\n"; return 43; }
+        sleepMs(600);
+        seq += 2;
+        play = std::max(play, unison::monotonicUs() + 100'000);
+        int64_t from = play;
+        sendRun(play, 20, 0);
+        if (peak(rendered(48000, 0.1, from, offset)) != 0) { std::cerr << "Pulse not postponed by program\n"; return 44; }
+        sleepMs(500);
+        seq += 2;
+        play = std::max(play, unison::monotonicUs() + 100'000);
+        from = play;
+        sendRun(play, 60, 0);
+        if (std::abs(peak(rendered(48000, 0.3, from, offset), 48000, 0.25) - 0.032f) > 0.001f) {
+            std::cerr << "Zero packets postponed the pulse\n";
+            return 45;
+        }
+        receiver.stop();
     }
 #ifdef _WIN32
     closesocket(socketFd);

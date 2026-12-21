@@ -63,9 +63,9 @@ class _Peer {
     this.receive = false,
     this.volume = VolumeSetting.initial,
     Map<String, _Endpoint>? endpoints,
-    Set<String>? keepAwakeEndpoints,
+    Map<String, int>? keepAwakeEndpoints,
   }) : endpoints = endpoints ?? {},
-       keepAwakeEndpoints = keepAwakeEndpoints ?? <String>{};
+       keepAwakeEndpoints = keepAwakeEndpoints ?? {};
 
   final String id;
   String name;
@@ -76,8 +76,8 @@ class _Peer {
   /// 各系统输出端（key 为 outputEndpoint）的延迟档案
   Map<String, _Endpoint> endpoints;
 
-  /// 开启音箱保活的出声端 key；不在延迟档案里，校准重建或撤销档案时不受影响
-  Set<String> keepAwakeEndpoints;
+  /// 开启音箱保活的出声端 key → 间隔（秒）；关闭即移除。不在延迟档案里，校准重建或撤销档案时不受影响
+  Map<String, int> keepAwakeEndpoints;
 
   Connection? connection;
   int? receiverId;
@@ -94,10 +94,11 @@ class _Peer {
   String? applied;
   int appliedAt = 0;
 
-  /// 设备回报的实际状态：是否在接收、生效的偏移、音箱保活、已设定的音量
+  /// 设备回报的实际状态：是否在接收、生效的偏移、音箱保活间隔、强制输出、已设定的音量
   bool? reportedReceiving;
   int? reportedOffsetUs;
-  bool? reportedKeepAwake;
+  int? reportedKeepAwakeIntervalSec;
+  bool? reportedForceOutput;
   double? reportedVolume;
 
   /// 设备声明支持黑屏，及回报的是否黑屏
@@ -122,7 +123,7 @@ class _Peer {
     'receive': receive,
     'volume': volume.toJson(),
     'endpoints': {for (final MapEntry(:key, :value) in endpoints.entries) key: value.toJson()},
-    'keepAwakeEndpoints': keepAwakeEndpoints.toList(),
+    'keepAwakeEndpoints': keepAwakeEndpoints,
   };
 
   static _Peer fromJson(String id, Map json) => _Peer(
@@ -137,9 +138,9 @@ class _Peer {
           if (key is String && value is Map) key: _Endpoint.fromJson(value),
     },
     keepAwakeEndpoints: {
-      if (json['keepAwakeEndpoints'] case final List stored)
-        for (final key in stored)
-          if (key is String) key,
+      if (json['keepAwakeEndpoints'] case final Map stored)
+        for (final MapEntry(:key, :value) in stored.entries)
+          if (key is String && value is int && value > 0) key: value,
     },
   );
 }
@@ -363,12 +364,13 @@ class SourceService implements Console {
     _publish();
   }
 
-  /// 应下发给设备的接收开关、偏移、音箱保活与音量；非参与者偏移为 0。校准期间暂停保活，
-  /// 校准中退出时断开前的最后一次下发按偏好恢复
-  ({bool receive, int offset, bool keepAwake, double? volume}) _desired(_Peer peer) => (
+  /// 应下发给设备的接收开关、偏移、音箱保活间隔、强制输出与音量；非参与者偏移为 0。校准期间暂停保活并
+  /// 强制输出，校准中退出时断开前的最后一次下发按偏好恢复
+  ({bool receive, int offset, int keepAwakeIntervalSec, bool forceOutput, double? volume}) _desired(_Peer peer) => (
     receive: peer.receive,
     offset: _plan.offsets[peer.id] ?? 0,
-    keepAwake: (!_calibrating || _exited) && peer.keepAwakeEndpoints.contains(_outputEndpoint(peer)),
+    keepAwakeIntervalSec: (!_calibrating || _exited) ? (peer.keepAwakeEndpoints[_outputEndpoint(peer)] ?? 0) : 0,
+    forceOutput: _calibrating && !_exited,
     volume: _boosted[peer.id] ?? peer.volume.target(_sourceVolume),
   );
 
@@ -377,7 +379,9 @@ class SourceService implements Console {
     final desired = _desired(peer);
     return peer.reportedReceiving == desired.receive &&
         (!desired.receive ||
-            (peer.reportedOffsetUs == desired.offset && peer.reportedKeepAwake == desired.keepAwake)) &&
+            (peer.reportedOffsetUs == desired.offset &&
+                peer.reportedKeepAwakeIntervalSec == desired.keepAwakeIntervalSec &&
+                peer.reportedForceOutput == desired.forceOutput)) &&
         (desired.volume == null || peer.reportedVolume == desired.volume);
   }
 
@@ -539,7 +543,8 @@ class SourceService implements Console {
             // 未知（null）与任何设置都不一致，持续重发直到设备确认
             ..reportedReceiving = message['receiving'] as bool?
             ..reportedOffsetUs = (message['offsetUs'] as num?)?.toInt()
-            ..reportedKeepAwake = message['keepAwake'] as bool?
+            ..reportedKeepAwakeIntervalSec = (message['keepAwakeIntervalSec'] as num?)?.toInt()
+            ..reportedForceOutput = message['forceOutput'] as bool?
             ..reportedVolume = (message['appliedVolume'] as num?)?.toDouble()
             ..blackout = message['blackout'] == true;
           _updateEndpoint(peer);
@@ -552,10 +557,12 @@ class SourceService implements Console {
               ..stableSince = null;
           } else {
             final stats = peer.stats;
+            // 输出停着时没有渲染，误差停在 0，不能算稳定
             final stable =
                 stats != null &&
                 stats.running &&
                 stats.clockReady &&
+                stats.outputRendering &&
                 stats.syncErrorUs.abs() <= _stableErrorUs;
             peer.stableSince = stable ? (peer.stableSince ?? nowUs) : null;
           }
@@ -605,7 +612,8 @@ class SourceService implements Console {
       ..applied = null
       ..reportedReceiving = null
       ..reportedOffsetUs = null
-      ..reportedKeepAwake = null
+      ..reportedKeepAwakeIntervalSec = null
+      ..reportedForceOutput = null
       ..reportedVolume = null
       ..resetStability();
     _links[connection] = peer;
@@ -701,9 +709,9 @@ class SourceService implements Console {
         if (args['on'] case final bool on) peer?.connection?.send({'t': MessageType.blackout, 'on': on});
       case Command.keepSpeakerAwake:
         if (peer != null) {
-          if (args case {'endpoint': final String endpoint, 'on': final bool on} when endpoint.isNotEmpty) {
-            if (on) {
-              peer.keepAwakeEndpoints.add(endpoint);
+          if (args case {'endpoint': final String endpoint, 'intervalSec': final int interval} when endpoint.isNotEmpty) {
+            if (interval > 0) {
+              peer.keepAwakeEndpoints[endpoint] = interval;
             } else {
               peer.keepAwakeEndpoints.remove(endpoint);
             }
@@ -1031,7 +1039,6 @@ class SourceService implements Console {
           volume: VolumeSetting.initial,
           actualVolume: _volume,
           stats: null,
-          keepSpeakerAwake: null,
         ),
         for (final peer in others)
           DeviceView(
@@ -1047,8 +1054,8 @@ class SourceService implements Console {
             actualVolume: peer.actualVolume,
             stats: peer.stats,
             blackout: peer.blackoutSupported && peer.connection != null ? peer.blackout : null,
-            keepSpeakerAwake: switch (_outputEndpoint(peer)) {
-              final key? => peer.keepAwakeEndpoints.contains(key),
+            keepAwakeIntervalSec: switch (_outputEndpoint(peer)) {
+              final key? => peer.keepAwakeEndpoints[key] ?? 0,
               null => null,
             },
           ),
@@ -1078,7 +1085,8 @@ class SourceService implements Console {
       final apply = jsonEncode({
         'receive': desired.receive,
         'offsetUs': desired.offset,
-        'keepAwake': desired.keepAwake,
+        'keepAwakeIntervalSec': desired.keepAwakeIntervalSec,
+        'forceOutput': desired.forceOutput,
         'volume': desired.volume,
         'boost': _boosted.containsKey(peer.id),
       });

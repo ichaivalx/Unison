@@ -35,7 +35,8 @@ class UnisonNativePlugin : public flutter::Plugin {
         } else if (method == "stopReceiver") { unison_windows::stop(); result->Success(); }
         else if (method == "setKeepAlive") result->Success();
         else if (method == "setReceiverOffsetUs") { unison_windows::offset(integer(args)); result->Success(); }
-        else if (method == "setReceiverKeepAwake") { unison_windows::keepAwake(std::get<bool>(*args)); result->Success(); }
+        else if (method == "setReceiverKeepAwake") { unison_windows::keepAwakeInterval(static_cast<int>(integer(args))); result->Success(); }
+        else if (method == "setReceiverForceOutput") { unison_windows::forceOutput(std::get<bool>(*args)); result->Success(); }
         else if (method == "outputDevices") {
           flutter::EncodableList devices;
           for (const auto& device : unison_windows::devices()) devices.emplace_back(flutter::EncodableMap{{Value("id"), Value(device.id)}, {Value("name"), Value(device.name)}});

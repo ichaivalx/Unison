@@ -1,6 +1,7 @@
 #include "unison/receiver.h"
 
 #include <aaudio/AAudio.h>
+#include <android/log.h>
 #include <jni.h>
 #include <algorithm>
 #include <atomic>
@@ -9,6 +10,9 @@
 #include <mutex>
 #include <thread>
 #include <time.h>
+
+// 临时：真机验证停流与恢复时序，验证后删除
+#define UNISON_TRACE(...) __android_log_print(ANDROID_LOG_INFO, "UnisonOutput", __VA_ARGS__)
 
 namespace {
 // 开流初期等待系统提供实测时间戳的最长时间；期间输出静音而不按推算位置渲染，避免高延迟输出开流爆音。
@@ -30,22 +34,12 @@ public:
             receiver.stop();
             return false;
         }
+        // 输出流的生命周期操作只在此线程进行。
         manager = std::thread([this] {
             while (active.load()) {
                 if (rebuild.exchange(false)) closeStream();
                 if (!stream) openStream();
-                if (stream) {
-                    int64_t frame = 0, timeNs = 0;
-                    auto result = AAudioStream_getTimestamp(stream, CLOCK_MONOTONIC, &frame, &timeNs);
-                    {
-                        std::lock_guard<std::mutex> guard(timestampMutex);
-                        stampValid = result == AAUDIO_OK;
-                        stampFrame = frame;
-                        stampTimeNs = timeNs;
-                    }
-                    updateXruns();
-                    updateOutputStats();
-                }
+                if (stream) manage();
                 std::unique_lock<std::mutex> guard(waitMutex);
                 wake.wait_for(guard, std::chrono::milliseconds(stream ? 10 : 500), [this] {
                     return !active.load() || rebuild.load();
@@ -88,6 +82,75 @@ public:
     }
 
 private:
+    // 流在运行时更新时间戳与统计，核心不需要输出时停流，让系统输出（如蓝牙 A2DP）挂起；迟滞由核心负责。
+    // 这条流还没有实测输出延迟时不停，否则音源无法为这台设备排程，恢复也只能静音等待。
+    // 流已停而核心需要输出时恢复。过渡状态中不发命令。
+    void manage() {
+        aaudio_stream_state_t state = AAUDIO_STREAM_STATE_UNINITIALIZED;
+        // 停流期间没有回调，系统断开流时不会触发 error 回调，这里发现后重建；查询出错同样说明流已不可用。
+        if (AAudioStream_waitForStateChange(stream, AAUDIO_STREAM_STATE_UNKNOWN, &state, 0) != AAUDIO_OK ||
+            state == AAUDIO_STREAM_STATE_DISCONNECTED) {
+            closeStream();
+            return;
+        }
+        updateXruns();
+        const bool needed = receiver.needsOutput();
+        if (needed && !traceNeeded) UNISON_TRACE("need t=%lld", static_cast<long long>(unison::monotonicUs()));  // 临时
+        traceNeeded = needed;  // 临时
+        if (state == AAUDIO_STREAM_STATE_STOPPED) {
+            if (needed) resume();
+            return;
+        }
+        if (state != AAUDIO_STREAM_STATE_STARTED) return;
+        // 恢复后出声设备变了按冷开流处理
+        if (verifyDevice) {
+            UNISON_TRACE("started t=%lld", static_cast<long long>(unison::monotonicUs()));  // 临时
+            verifyDevice = false;
+            if (AAudioStream_getDeviceId(stream) != outputDeviceId.load()) {
+                closeStream();
+                return;
+            }
+        }
+        int64_t frame = 0, timeNs = 0;
+        auto result = AAudioStream_getTimestamp(stream, CLOCK_MONOTONIC, &frame, &timeNs);
+        {
+            std::lock_guard<std::mutex> guard(timestampMutex);
+            // 只认本轮启动之后发声的帧
+            stampValid = result == AAUDIO_OK && timeNs >= runStartNs;
+            stampFrame = frame;
+            stampTimeNs = timeNs;
+            if (stampValid && traceStampRun != run) {  // 临时
+                traceStampRun = run;
+                UNISON_TRACE("timestamp t=%lld run=%llu stampUs=%lld frame=%lld", static_cast<long long>(unison::monotonicUs()),
+                    static_cast<unsigned long long>(run), static_cast<long long>(timeNs / 1000), static_cast<long long>(frame));
+            }
+        }
+        updateOutputStats();
+        if (!needed && haveMeasuredLatency.load()) {
+            UNISON_TRACE("stop t=%lld", static_cast<long long>(unison::monotonicUs()));  // 临时
+            if (AAudioStream_requestStop(stream) != AAUDIO_OK) closeStream();
+        }
+    }
+
+    // 同一条流停流后恢复。此前有过实测时间戳时，本轮从首次回调起按历史输出延迟推算发声时刻，不再静音等待；
+    // 没有时与冷开流一样等待。
+    void resume() {
+        {
+            std::lock_guard<std::mutex> lock(timestampMutex);
+            stampValid = false;
+            runStartNs = unison::monotonicUs() * 1000;
+            ++run;
+            warmRun = haveMeasuredLatency.load();
+            warmLatencyUs = measuredLatencyUs.load();
+        }
+        receiver.resumeOutput();
+        runStartedAtUs.store(unison::monotonicUs());
+        UNISON_TRACE("resume t=%lld warm=%d latencyUs=%.0f", static_cast<long long>(runStartedAtUs.load()),  // 临时
+            haveMeasuredLatency.load() ? 1 : 0, measuredLatencyUs.load());
+        verifyDevice = true;
+        if (AAudioStream_requestStart(stream) != AAUDIO_OK) closeStream();
+    }
+
     std::string sourceHost;
     void stopLocked() {
         active.store(false); wake.notify_all();
@@ -101,11 +164,27 @@ private:
     std::atomic<int> outputRate{0};
     std::atomic<int> outputDeviceId{0}, outputSharing{0}, outputPerformance{0}, outputUsage{0};
     std::atomic<int64_t> outputFramesWritten{0};
-    std::atomic<int64_t> streamOpenedAtUs{0};
+    // 本轮启动（开流或恢复）的时刻
+    std::atomic<int64_t> runStartedAtUs{0};
     int streamXruns = 0;
     AAudioStream* stream = nullptr;
+    bool verifyDevice = false;
+    // 以下由 timestampMutex 保护：最近的实测时间戳及其是否属于本轮，本轮的序号、是否可按历史延迟推算及该延迟
     bool stampValid = false;
     int64_t stampFrame = 0, stampTimeNs = 0;
+    int64_t runStartNs = 0;
+    uint64_t run = 0;
+    bool warmRun = false;
+    double warmLatencyUs = 0;
+    // 本条流按实测时间戳平滑的输出延迟；冷开流时清空
+    std::atomic<bool> haveMeasuredLatency{false};
+    std::atomic<double> measuredLatencyUs{0};
+    // 仅回调使用：推算锚点所属的轮次，及锚点的写入帧位置与其发声时刻
+    uint64_t anchorRun = 0;
+    int64_t anchorFrames = 0, anchorUs = 0;
+    // 临时：验证日志的状态
+    bool traceNeeded = false;
+    uint64_t traceStampRun = 0, traceCallbackRun = 0, traceAudioRun = 0;
 
     static aaudio_data_callback_result_t audioCallback(AAudioStream* stream, void* user,
                                                        void* audio, int32_t frames) {
@@ -114,17 +193,47 @@ private:
         int64_t written = AAudioStream_getFramesWritten(stream);
         int64_t now = unison::monotonicUs();
         int64_t firstFrameUs;
-        bool real;
+        bool real, warm;
         int64_t stampFrame, stampTimeNs;
+        uint64_t run;
+        double warmLatencyUs;
         {
             std::lock_guard<std::mutex> lock(self.timestampMutex);
             real = self.stampValid && now - self.stampTimeNs / 1000 < 100'000;
             stampFrame = self.stampFrame;
             stampTimeNs = self.stampTimeNs;
+            run = self.run;
+            warm = self.warmRun;
+            warmLatencyUs = self.warmLatencyUs;
         }
+        if (self.traceCallbackRun != run) {  // 临时
+            self.traceCallbackRun = run;
+            UNISON_TRACE("callback t=%lld run=%llu written=%lld real=%d warm=%d", static_cast<long long>(now),
+                static_cast<unsigned long long>(run), static_cast<long long>(written), real ? 1 : 0, warm ? 1 : 0);
+        }
+        bool measured = true;
         if (real) {
             firstFrameUs = stampTimeNs / 1000 + static_cast<int64_t>((written - stampFrame) * 1e6 / rate);
-        } else if (now - self.streamOpenedAtUs.load() < kTimestampWaitUs) {
+            self.anchorRun = run;
+            self.anchorFrames = written;
+            self.anchorUs = firstFrameUs;
+            const double latency = static_cast<double>(firstFrameUs - now);
+            const double duration = static_cast<double>(frames) / rate;
+            const double previous = self.measuredLatencyUs.load();
+            self.measuredLatencyUs.store(self.haveMeasuredLatency.load()
+                ? previous + duration / (0.25 + duration) * (latency - previous) : latency);
+            self.haveMeasuredLatency.store(true);
+        } else if (self.anchorRun == run || warm) {
+            // 本轮暂时没有实测值：从最近的锚点按写入帧数推算，不计入输出延迟。恢复轮次的首次回调以历史输出延迟
+            // 建立锚点；本轮见过实测值后锚点随实测更新。
+            if (self.anchorRun != run) {
+                self.anchorRun = run;
+                self.anchorFrames = written;
+                self.anchorUs = now + static_cast<int64_t>(warmLatencyUs);
+            }
+            firstFrameUs = self.anchorUs + static_cast<int64_t>((written - self.anchorFrames) * 1e6 / rate);
+            measured = false;
+        } else if (now - self.runStartedAtUs.load() < kTimestampWaitUs) {
             std::fill_n(static_cast<float*>(audio), static_cast<size_t>(frames) * 2, 0.0f);
             return AAUDIO_CALLBACK_RESULT_CONTINUE;
         } else {
@@ -132,7 +241,17 @@ private:
             queued = std::max<int64_t>(queued, AAudioStream_getBufferSizeInFrames(stream));
             firstFrameUs = now + static_cast<int64_t>(queued * 1e6 / rate);
         }
-        self.receiver.render(static_cast<float*>(audio), frames, rate, firstFrameUs, real);
+        self.receiver.render(static_cast<float*>(audio), frames, rate, firstFrameUs, real, measured);
+        if (self.traceAudioRun != run) {  // 临时
+            const float* samples = static_cast<const float*>(audio);
+            for (int32_t i = 0; i < frames * 2; ++i) {
+                if (samples[i] == 0) continue;
+                self.traceAudioRun = run;
+                UNISON_TRACE("audio t=%lld run=%llu firstFrameUs=%lld offsetFrames=%d real=%d", static_cast<long long>(now),
+                    static_cast<unsigned long long>(run), static_cast<long long>(firstFrameUs), i / 2, real ? 1 : 0);
+                break;
+            }
+        }
         return AAUDIO_CALLBACK_RESULT_CONTINUE;
     }
 
@@ -144,7 +263,12 @@ private:
         {
             std::lock_guard<std::mutex> lock(timestampMutex);
             stampValid = false;
+            runStartNs = unison::monotonicUs() * 1000;
+            ++run;
+            warmRun = false;
         }
+        haveMeasuredLatency.store(false);
+        verifyDevice = false;
         AAudioStreamBuilder* builder = nullptr;
         if (AAudio_createStreamBuilder(&builder) != AAUDIO_OK) return false;
         AAudioStreamBuilder_setDirection(builder, AAUDIO_DIRECTION_OUTPUT);
@@ -170,7 +294,7 @@ private:
         outputRate.store(AAudioStream_getSampleRate(stream));
         streamXruns = 0;
         receiver.resetOutputTiming();
-        streamOpenedAtUs.store(unison::monotonicUs());
+        runStartedAtUs.store(unison::monotonicUs());
         if (AAudioStream_requestStart(stream) != AAUDIO_OK) {
             closeStream();
             return false;
@@ -226,8 +350,12 @@ Java_io_github_ichaivalx_unison_ReceiverEngine_setOffsetUs(JNIEnv*, jobject, jlo
     engine.receiver.setOffsetUs(us);
 }
 extern "C" JNIEXPORT void JNICALL
-Java_io_github_ichaivalx_unison_ReceiverEngine_setKeepAwake(JNIEnv*, jobject, jboolean on) {
-    engine.receiver.setKeepAwake(on == JNI_TRUE);
+Java_io_github_ichaivalx_unison_ReceiverEngine_setKeepAwakeIntervalSec(JNIEnv*, jobject, jint seconds) {
+    engine.receiver.setKeepAwakeIntervalSec(seconds);
+}
+extern "C" JNIEXPORT void JNICALL
+Java_io_github_ichaivalx_unison_ReceiverEngine_setForceOutput(JNIEnv*, jobject, jboolean on) {
+    engine.receiver.setForceOutput(on == JNI_TRUE);
 }
 extern "C" JNIEXPORT jstring JNICALL
 Java_io_github_ichaivalx_unison_ReceiverEngine_statsJson(JNIEnv* env, jobject) {

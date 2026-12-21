@@ -73,34 +73,51 @@ class _SettingsSheetState extends State<_SettingsSheet> {
     } catch (_) {}
   }
 
-  /// 各接收端当前出声端的保活开关；校准中或与音源断开时只显示不可改
+  /// 音箱保活间隔的可选档位（秒），0 为关闭
+  static const _keepAwakeIntervals = [0, 120, 300, 600, 900];
+
+  static String _intervalLabel(int seconds) => switch (seconds) {
+    0 => '关闭',
+    final s when s % 60 == 0 => '每 ${s ~/ 60} 分钟',
+    final s => '每 $s 秒',
+  };
+
+  /// 各接收端当前出声端的保活间隔；校准中或与音源断开时只显示不可改
   Widget _keepAwake(Console console, TextStyle? hint) {
     final state = console.state.value;
     final devices = [
       if (state != null)
         for (final device in state.devices)
-          if (!device.isSource && device.keepSpeakerAwake != null) device,
+          if (!device.isSource && device.keepAwakeIntervalSec != null) device,
     ];
     if (state == null || devices.isEmpty) return _noReceivers(hint);
     final enabled = console.connected.value && state.calibration.stage != CalibrationStage.running;
     return Column(
       children: [
         for (final device in devices)
-          SwitchListTile(
+          ListTile(
             contentPadding: EdgeInsets.zero,
             title: Text(device.name.isEmpty ? '未命名设备' : device.name),
             subtitle: Text(
               device.stats!.outputDevice.isEmpty ? '当前输出' : device.stats!.outputDevice,
               style: hint,
             ),
-            value: device.keepSpeakerAwake!,
-            onChanged: enabled
-                ? (value) => console.command(Command.keepSpeakerAwake, {
-                    'id': device.id,
-                    'endpoint': device.stats!.outputEndpoint,
-                    'on': value,
-                  })
-                : null,
+            trailing: DropdownButton<int>(
+              value: device.keepAwakeIntervalSec,
+              underline: const SizedBox.shrink(),
+              items: [
+                // 档位之外的间隔（其他途径设置的）也列出
+                for (final seconds in {..._keepAwakeIntervals, device.keepAwakeIntervalSec!}.toList()..sort())
+                  DropdownMenuItem(value: seconds, child: Text(_intervalLabel(seconds))),
+              ],
+              onChanged: enabled
+                  ? (seconds) => console.command(Command.keepSpeakerAwake, {
+                      'id': device.id,
+                      'endpoint': device.stats!.outputEndpoint,
+                      'intervalSec': seconds,
+                    })
+                  : null,
+            ),
           ),
       ],
     );
@@ -186,7 +203,7 @@ class _SettingsSheetState extends State<_SettingsSheet> {
           const SizedBox(height: 24),
           Text('音箱保活', style: label),
           const SizedBox(height: 6),
-          Text('静音时播放听不见的低频信号，防止音箱自动关机；校准时暂停', style: hint),
+          Text('没有内容时定期播放几秒听不见的低频信号，防止音箱自动关机；间隔要明显短于音箱的自动关机时间。校准时暂停', style: hint),
           if (widget.console case final console?)
             ListenableBuilder(
               listenable: Listenable.merge([console.state, console.connected]),

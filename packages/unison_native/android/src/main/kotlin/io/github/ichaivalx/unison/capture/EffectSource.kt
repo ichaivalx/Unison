@@ -18,6 +18,10 @@ import kotlin.math.pow
 
 internal class EffectSource {
     var onSessionsChanged: (() -> Unit)? = null
+    /** 要采集的播放从无到有；在查询输出线程与挂载效果之前调用，在 handler 线程上 */
+    var onPlaybackStarted: (() -> Unit)? = null
+    /** 上次核对时是否有要采集的播放；只在 handler 线程上读写 */
+    private var playing = false
     /**
      * [packageName]、[appName] 为播放应用的包名与显示名称，[outputIo]、[channel] 为按 dumpsys 核实的输出线程与
      * 通道，[delayUs] 为效果上生效的本机延迟；[io] 为采集包里的 io，只用于诊断与触发核实（会话迁移而效果
@@ -166,6 +170,9 @@ internal class EffectSource {
             if (session > 0) wanted[session] = uid
             else if (session < 0) unknown.add(uid to (getPid.invoke(config) as Int))
         }
+        val nowPlaying = wanted.isNotEmpty() || unknown.isNotEmpty()
+        if (nowPlaying && !playing) onPlaybackStarted?.invoke()
+        playing = nowPlaying
         calibrationSession?.let { wanted[it] = android.os.Process.myUid() }
         needsSessionLookup = unknown.isNotEmpty()
         val unresolved = unknown.toMutableSet()

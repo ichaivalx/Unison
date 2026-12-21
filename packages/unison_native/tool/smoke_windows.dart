@@ -29,7 +29,8 @@ Future<void> main(List<String> args) async {
     await UnisonNative.setVolume(0);
     await UnisonNative.setReceiverOffsetUs(1250);
     await UnisonNative.startReceiver(sourceHost: args.isEmpty ? '127.0.0.1' : args.first);
-    await UnisonNative.setReceiverKeepAwake(true);
+    await UnisonNative.setReceiverKeepAwake(120);
+    await UnisonNative.setReceiverForceOutput(true);
     await Future<void>.delayed(const Duration(seconds: 3));
     if (!stats.any((s) => s.running)) throw StateError('Missing running statistics');
     final hadOutput = stats.any((s) => s.outputDevice.isNotEmpty);

@@ -123,30 +123,71 @@ bool sameAddress(const sockaddr_in& a, const sockaddr_in& b) {
     return a.sin_addr.s_addr == b.sin_addr.s_addr && a.sin_port == b.sin_port;
 }
 
-// 节目安静满 2 秒后淡入约 −30 dBFS 的 20 Hz 正弦，节目超过该幅度即淡出；逐帧判断，与回调块大小无关。
+// 最后一个音频包的播放期限过去后仍需要输出的时间；音源的唤醒提示的有效期。
+constexpr int64_t kIdleHoldUs = 1'000'000;
+constexpr int64_t kWakeHoldUs = 2'000'000;
+
+// 音箱保活脉冲：开启时，上次有效信号（超过幅度的节目，或一次播完的脉冲）之后满一个间隔即到期；到期后从真正
+// 渲染出来起按已生成帧数播放 3 秒约 −30 dBFS 的 20 Hz 正弦。节目超过该幅度即淡出并重新计时。
+// 到期时刻按单调时钟保存，与振荡器状态分开：停流、恢复、输出重建、换源都不改动它。
 // 只叠加到节目上、不改动节目，增量限制在剩余余量内，淡出期间也不新增削波。
-struct StandbyTone {
-    static constexpr double kHz = 20, kAmplitude = 0.032, kQuietSeconds = 2, kFadeInSeconds = 0.25, kFadeOutSeconds = 0.05;
-    double quietSeconds = 0;
+struct KeepAwake {
+    static constexpr double kHz = 20, kAmplitude = 0.032, kPulseSeconds = 3, kFadeInSeconds = 0.25, kFadeOutSeconds = 0.05;
+    int64_t intervalUs = 0;
+    int64_t dueUs = 0;
+    bool haveSignal = false;
+    int64_t lastSignalUs = 0;
+    bool pulsing = false;
+    int64_t pulseFrames = 0;
     double phase = 0;
     double gain = 0;
 
-    void mix(float* stereo, int frames, int deviceRate, bool enabled) {
-        if (!enabled && gain == 0) {
-            quietSeconds = 0;
+    void setInterval(int64_t us, int64_t now) {
+        const int64_t previous = intervalUs;
+        intervalUs = std::max<int64_t>(0, us);
+        if (intervalUs == 0) {
+            pulsing = false;
             return;
         }
+        if (intervalUs == previous) return;
+        // 从上次有效信号起算（关闭期间也在记录），已过则立即到期；从未有过有效信号时立即到期。
+        dueUs = haveSignal ? lastSignalUs + intervalUs : now;
+    }
+    void signal(int64_t now) {
+        haveSignal = true;
+        lastSignalUs = now;
+        dueUs = now + intervalUs;
+    }
+    bool due(int64_t now) const { return intervalUs > 0 && now >= dueUs; }
+    bool sounding() const { return pulsing || gain > 0; }
+    // 振荡器从静音重新开始；未播完的脉冲作废，到期时刻不变，仍到期时重新完整播放。
+    void resetOscillator() {
+        pulsing = false;
+        pulseFrames = 0;
+        phase = gain = 0;
+    }
+
+    void mix(float* stereo, int frames, int deviceRate, int64_t now) {
+        bool program = false;
+        for (int i = 0; i < frames * 2 && !program; ++i) program = std::abs(stereo[i]) > kAmplitude;
+        if (program) signal(now);
+        if (!pulsing && gain == 0 && !due(now)) return;
         constexpr double twoPi = 2 * 3.14159265358979323846;
-        const double frameSeconds = 1.0 / deviceRate;
         const double rise = 1 / (kFadeInSeconds * deviceRate), fall = 1 / (kFadeOutSeconds * deviceRate);
         const double advance = twoPi * kHz / deviceRate;
+        const auto total = static_cast<int64_t>(std::llround(kPulseSeconds * deviceRate));
+        const auto fadeOut = static_cast<int64_t>(std::llround(kFadeOutSeconds * deviceRate));
         for (int i = 0; i < frames; ++i) {
             float& left = stereo[i * 2];
             float& right = stereo[i * 2 + 1];
             const double peak = std::max(std::abs(left), std::abs(right));
-            if (peak > kAmplitude) quietSeconds = 0;
-            else if (quietSeconds < kQuietSeconds) quietSeconds += frameSeconds;
-            const double target = enabled && quietSeconds >= kQuietSeconds ? 1 : 0;
+            if (peak > kAmplitude) pulsing = false;
+            else if (!pulsing && gain == 0 && due(now)) {
+                pulsing = true;
+                pulseFrames = 0;
+                phase = 0;
+            }
+            const double target = pulsing && pulseFrames < total - fadeOut ? 1 : 0;
             gain = gain < target ? std::min(target, gain + rise) : std::max(target, gain - fall);
             if (gain > 0) {
                 const double limit = std::max(0.0, 1 - peak);
@@ -155,6 +196,10 @@ struct StandbyTone {
                 right += delta;
                 phase += advance;
                 if (phase >= twoPi) phase -= twoPi;
+            }
+            if (pulsing && ++pulseFrames >= total && gain == 0) {
+                pulsing = false;
+                signal(now);
             }
         }
     }
@@ -169,7 +214,7 @@ struct Receiver::State {
     struct ClockSample { double rtt; double offset; };
     using PacketMap = std::map<std::pair<int64_t, uint32_t>, Packet>;
     struct Statistics {
-        bool running, selected, clockReady, realTimestamp, hasOutputLatency;
+        bool running, selected, clockReady, realTimestamp, hasOutputLatency, rendering;
         in_addr sourceIp;
         double clockOffset, minRtt, bufferMs, errorUs, correction, userOffsetUs, outputLatencyUs;
         uint64_t lost, late, relocations, xruns;
@@ -229,8 +274,13 @@ struct Receiver::State {
     bool hasOutputLatency = false;
     double outputLatencyUs = 0;
     double kernelScale = 1;
-    bool keepAwake = false;
-    StandbyTone standbyTone;
+    // 已收到音频包中最晚的播放期限，收包时按当时的时钟差与偏移换算到本机时钟，之后不随它们变化
+    bool haveLatestPlay = false;
+    int64_t latestDeadlineUs = 0;
+    // 音源唤醒提示的有效期限（本机时钟）
+    int64_t wakeUntilUs = 0;
+    bool forceOutput = false;
+    KeepAwake keepAwake;
 #ifdef _WIN32
     bool winsock = false;
 #endif
@@ -246,6 +296,7 @@ struct Receiver::State {
             clockOffset = minRtt = errorUs = integral = correction = bufferMs = 0;
             accounted = false;
             haveSequence = false;
+            haveLatestPlay = false;
             latePacketsPerSecond = 0;
             lateAvgMs = lateMaxMs = 0;
         }
@@ -290,7 +341,8 @@ struct Receiver::State {
 
     Statistics snapshot() {
         std::lock_guard<std::mutex> lock(mutex);
-        return {running.load(), selected, clockReady, realTimestamp, hasOutputLatency, source.sin_addr,
+        const bool rendering = lastRenderAtUs != 0 && monotonicUs() - lastRenderAtUs < 100'000;
+        return {running.load(), selected, clockReady, realTimestamp, hasOutputLatency, rendering, source.sin_addr,
                 clockOffset, minRtt, bufferMs, errorUs, correction, userOffsetUs, outputLatencyUs,
                 lost, late, relocations, xruns.load(), latePacketsPerSecond, lateAvgMs, lateMaxMs, packets.size()};
     }
@@ -381,6 +433,8 @@ struct Receiver::State {
             {
                 std::lock_guard<std::mutex> lock(mutex);
                 if (!haveSequence || static_cast<int32_t>(seq - highestSequence) > 0) { highestSequence = seq; haveSequence = true; }
+                const auto deadline = static_cast<int64_t>(std::llround(playTime + kPacketUs - clockOffset + userOffsetUs));
+                if (!haveLatestPlay || deadline > latestDeadlineUs) { latestDeadlineUs = deadline; haveLatestPlay = true; }
                 if (reading && playTime + kPacketUs <= readTime) {
                     ++late;
                     // 收包减去本机应播时刻；仅错过输出队列写入期限时可能为负。
@@ -398,6 +452,9 @@ struct Receiver::State {
                     }
                 }
             }
+        } else if (type == MsgType::Wake && bytes == 0) {
+            std::lock_guard<std::mutex> lock(mutex);
+            wakeUntilUs = now + kWakeHoldUs;
         } else if (type == MsgType::Bye && bytes == 0) {
             if (fixedSource) selectSource(source, now);
             else {
@@ -585,8 +642,10 @@ bool Receiver::start(const std::string& sourceIp) {
         s.realTimestamp = false;
         s.hasOutputLatency = false;
         s.outputLatencyUs = 0;
-        s.keepAwake = false;
-        s.standbyTone = StandbyTone{};
+        s.haveLatestPlay = false;
+        s.wakeUntilUs = 0;
+        s.forceOutput = false;
+        s.keepAwake = KeepAwake{};
     }
     if (s.fixedSource) {
         sockaddr_in address{};
@@ -631,9 +690,24 @@ void Receiver::setOffsetMs(float ms) {
     state_->userOffsetUs = ms * 1000.0;
 }
 
-void Receiver::setKeepAwake(bool on) {
+void Receiver::setKeepAwakeIntervalSec(int seconds) {
     std::lock_guard<std::mutex> lock(state_->mutex);
-    state_->keepAwake = on;
+    state_->keepAwake.setInterval(int64_t{seconds} * 1'000'000, monotonicUs());
+}
+
+void Receiver::setForceOutput(bool on) {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    state_->forceOutput = on;
+}
+
+bool Receiver::needsOutput() {
+    auto& s = *state_;
+    std::lock_guard<std::mutex> lock(s.mutex);
+    const int64_t now = monotonicUs();
+    if (s.forceOutput || now < s.wakeUntilUs) return true;
+    // 渲染时为插值保留的旧包不算，按最晚的本机播放期限判断。
+    if (s.clockReady && s.haveLatestPlay && now < s.latestDeadlineUs + kIdleHoldUs) return true;
+    return s.keepAwake.due(now) || s.keepAwake.sounding();
 }
 
 void Receiver::resetOutputTiming() {
@@ -645,13 +719,21 @@ void Receiver::resetOutputTiming() {
     s.errorUs = s.integral = s.correction = 0;
     s.hasOutputLatency = false;
     s.outputLatencyUs = 0;
-    // 新输出重新等待安静；流重建、音源离线不打断保活。
-    s.standbyTone = StandbyTone{};
+    s.keepAwake.resetOscillator();
+}
+
+void Receiver::resumeOutput() {
+    auto& s = *state_;
+    std::lock_guard<std::mutex> lock(s.mutex);
+    s.reading = false;
+    s.lastRenderAtUs = 0;
+    s.errorUs = s.integral = s.correction = 0;
 }
 
 void Receiver::addXruns(uint32_t count) { state_->xruns.fetch_add(count); }
 
-void Receiver::render(float* stereo, int frames, int deviceRate, int64_t firstFrameUs, bool realTimestamp) {
+void Receiver::render(float* stereo, int frames, int deviceRate, int64_t firstFrameUs, bool realTimestamp,
+                      bool measureLatency) {
     auto& s = *state_;
     std::fill(stereo, stereo + frames * 2, 0.0f);
     std::lock_guard<std::mutex> lock(s.mutex);
@@ -660,10 +742,10 @@ void Receiver::render(float* stereo, int frames, int deviceRate, int64_t firstFr
     s.realTimestamp = realTimestamp;
     const double duration = static_cast<double>(frames) / deviceRate;
     const double latency = static_cast<double>(firstFrameUs - now);
-    if (!s.hasOutputLatency) {
+    if (measureLatency && !s.hasOutputLatency) {
         s.outputLatencyUs = latency;
         s.hasOutputLatency = true;
-    } else {
+    } else if (measureLatency) {
         const double alpha = duration / (0.25 + duration);
         s.outputLatencyUs += alpha * (latency - s.outputLatencyUs);
     }
@@ -695,7 +777,7 @@ void Receiver::render(float* stereo, int frames, int deviceRate, int64_t firstFr
         s.bufferMs = s.packets.empty() ? 0 : std::max(0.0, (s.packets.rbegin()->first.first + kPacketUs - s.readTime) / 1000.0);
     }
     // 无时钟、无音频、音源静默或丢包时同样生效。
-    s.standbyTone.mix(stereo, frames, deviceRate, s.keepAwake);
+    s.keepAwake.mix(stereo, frames, deviceRate, now);
 }
 
 std::string Receiver::statsJson() {
@@ -720,6 +802,7 @@ std::string Receiver::statsJson() {
         << ",\"xruns\":" << s.xruns
         << ",\"offsetMs\":" << s.userOffsetUs / 1000
         << ",\"realTimestamp\":" << (s.realTimestamp ? "true" : "false")
+        << ",\"outputRendering\":" << (s.rendering ? "true" : "false")
         << ",\"outputLatencyUs\":";
     if (s.hasOutputLatency) out << std::llround(s.outputLatencyUs);
     else out << "null";

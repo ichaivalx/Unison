@@ -147,6 +147,7 @@ ReceiverStats _stats({required bool clockReady, required int errorUs}) => Receiv
   outputDevice: '扬声器',
   outputEndpoint: '2:扬声器',
   outputLatencyUs: 42000,
+  outputRendering: true,
 );
 
 ConsoleState _state() => ConsoleState(
@@ -207,7 +208,7 @@ ConsoleState _state() => ConsoleState(
       actualVolume: 0.55,
       stats: _stats(clockReady: true, errorUs: 120),
       blackout: false,
-      keepSpeakerAwake: false,
+      keepAwakeIntervalSec: 0,
     ),
     DeviceView(
       id: 'phone',
@@ -221,7 +222,7 @@ ConsoleState _state() => ConsoleState(
       volume: const VolumeSetting(mode: VolumeMode.independent, offset: 0, level: 0.4),
       actualVolume: 0.4,
       stats: _stats(clockReady: false, errorUs: 0),
-      keepSpeakerAwake: true,
+      keepAwakeIntervalSec: 300,
     ),
     const DeviceView(
       id: 'speaker',

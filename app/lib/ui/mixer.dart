@@ -154,7 +154,7 @@ class ChannelStrip extends StatelessWidget {
                         children: [
                           Icon(_icon, size: 16, color: device.isSource ? colors.primary : colors.onSurfaceVariant),
                           // 只提示状态，开关在设置面板
-                          if (device.keepSpeakerAwake == true) ...[
+                          if ((device.keepAwakeIntervalSec ?? 0) > 0) ...[
                             const SizedBox(width: 4),
                             Tooltip(
                               message: '音箱保活已开启',
