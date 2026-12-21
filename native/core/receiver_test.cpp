@@ -361,13 +361,13 @@ int main() {
         if (peak(after, 48000, 0.01) != 0) { std::cerr << "Pulse not interrupted by program\n"; return 43; }
         sleepMs(600);
         seq += 2;
-        play = std::max(play, unison::monotonicUs() + 100'000);
+        play = std::max(play + 5'000, unison::monotonicUs() + 100'000);
         int64_t from = play;
         sendRun(play, 20, 0);
         if (peak(rendered(48000, 0.1, from, offset)) != 0) { std::cerr << "Pulse not postponed by program\n"; return 44; }
         sleepMs(500);
         seq += 2;
-        play = std::max(play, unison::monotonicUs() + 100'000);
+        play = std::max(play + 5'000, unison::monotonicUs() + 100'000);
         from = play;
         sendRun(play, 60, 0);
         if (std::abs(peak(rendered(48000, 0.3, from, offset), 48000, 0.25) - 0.032f) > 0.001f) {
