@@ -225,6 +225,10 @@ extern "C" JNIEXPORT void JNICALL
 Java_io_github_ichaivalx_unison_ReceiverEngine_setOffsetUs(JNIEnv*, jobject, jlong us) {
     engine.receiver.setOffsetUs(us);
 }
+extern "C" JNIEXPORT void JNICALL
+Java_io_github_ichaivalx_unison_ReceiverEngine_setKeepAwake(JNIEnv*, jobject, jboolean on) {
+    engine.receiver.setKeepAwake(on == JNI_TRUE);
+}
 extern "C" JNIEXPORT jstring JNICALL
 Java_io_github_ichaivalx_unison_ReceiverEngine_statsJson(JNIEnv* env, jobject) {
     return env->NewStringUTF(engine.stats().c_str());

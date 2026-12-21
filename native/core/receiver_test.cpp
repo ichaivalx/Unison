@@ -205,6 +205,57 @@ int main() {
         return 18;
     }
     receiver.stop();
+    // 音箱保活：接收运行但无时钟和音频；只推进渲染帧数，不做真实等待。
+    {
+        auto rendered = [&](int rate, double seconds) {
+            const int frames = static_cast<int>(std::lround(seconds * rate));
+            const int chunk = rate / 100;
+            std::vector<float> out(frames * 2);
+            for (int at = 0; at < frames; at += chunk)
+                receiver.render(out.data() + at * 2, std::min(chunk, frames - at), rate, unison::monotonicUs() + 20'000, true);
+            return out;
+        };
+        auto peak = [](const std::vector<float>& samples) {
+            float value = 0;
+            for (float sample : samples) value = std::max(value, std::abs(sample));
+            return value;
+        };
+        for (int rate : {48000, 44100}) {
+            drain();
+            if (!receiver.start("127.0.0.1")) return 19;
+            if (peak(rendered(rate, 3)) != 0) { std::cerr << "Standby tone while off at " << rate << "Hz\n"; return 20; }
+            receiver.setKeepAwake(true);
+            if (peak(rendered(rate, 2)) > 1e-6f) { std::cerr << "Standby tone before 2s quiet at " << rate << "Hz\n"; return 21; }
+            rendered(rate, 0.3);
+            const auto tone = rendered(rate, 1);
+            const int frames = static_cast<int>(tone.size() / 2);
+            int firstCrossing = -1, lastCrossing = -1, crossings = 0;
+            for (int i = 0; i < frames; ++i) {
+                if (tone[i * 2] != tone[i * 2 + 1]) { std::cerr << "Standby tone channels differ at " << rate << "Hz\n"; return 22; }
+                if (i && tone[(i - 1) * 2] < 0 && tone[i * 2] >= 0) {
+                    if (firstCrossing < 0) firstCrossing = i;
+                    lastCrossing = i;
+                    ++crossings;
+                }
+            }
+            const double hz = crossings > 1 ? (crossings - 1) * static_cast<double>(rate) / (lastCrossing - firstCrossing) : 0;
+            const float level = peak(tone);
+            std::cout << "standby tone: " << rate << "Hz output, level=" << level << ", frequency=" << hz << "Hz\n";
+            if (std::abs(level - 0.032f) > 0.001f || std::abs(hz - 20) > 0.1) return 23;
+            if (rate == 48000) receiver.stop();
+        }
+        // 关闭后淡出完成即为纯零；resetOutputTiming 后重新等待 2 秒。
+        receiver.setKeepAwake(false);
+        rendered(44100, 0.06);
+        if (peak(rendered(44100, 1)) != 0) { std::cerr << "Standby tone after off\n"; return 24; }
+        receiver.setKeepAwake(true);
+        if (peak(rendered(44100, 2.5)) < 0.03f) { std::cerr << "Standby tone missing after on\n"; return 25; }
+        receiver.resetOutputTiming();
+        if (peak(rendered(44100, 2)) > 1e-6f || peak(rendered(44100, 0.5)) < 0.03f) { std::cerr << "Standby tone not restarted after resetOutputTiming\n"; return 26; }
+        // 接收停止后恒为零。
+        receiver.stop();
+        if (peak(rendered(44100, 3)) != 0) { std::cerr << "Standby tone after stop\n"; return 27; }
+    }
 #ifdef _WIN32
     closesocket(socketFd);
     WSACleanup();

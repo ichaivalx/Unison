@@ -45,8 +45,8 @@ class _MixerState extends State<Mixer> {
   Widget build(BuildContext context) {
     final state = widget.state;
     final calibrating = state.calibration.stage == CalibrationStage.running;
-    // 有设备可黑屏时各条都留出按键的位置，推子保持对齐
-    final blackout = state.devices.any((d) => d.blackout != null);
+    // 有设备可黑屏或有接收端（音箱保活）时各条都留出按键行，推子保持对齐
+    final buttonRow = state.devices.any((d) => d.blackout != null || !d.isSource);
     return Scrollbar(
       controller: _scroll,
       child: ListView.separated(
@@ -63,7 +63,7 @@ class _MixerState extends State<Mixer> {
             device: device,
             source: state.source,
             calibrating: calibrating,
-            blackoutRow: blackout,
+            buttonRow: buttonRow,
           );
         },
       ),
@@ -79,7 +79,7 @@ class ChannelStrip extends StatelessWidget {
     required this.device,
     required this.source,
     required this.calibrating,
-    required this.blackoutRow,
+    required this.buttonRow,
   });
 
   final Console console;
@@ -89,8 +89,8 @@ class ChannelStrip extends StatelessWidget {
   /// 校准期间偏移不可调
   final bool calibrating;
 
-  /// 留出黑屏按键的位置；设备支持黑屏时显示按键
-  final bool blackoutRow;
+  /// 留出底部按键行；接收端显示音箱保活，设备支持黑屏时显示黑屏
+  final bool buttonRow;
 
   /// 偏移每格 0.5ms
   static const _offsetStep = 500;
@@ -129,6 +129,36 @@ class ChannelStrip extends StatelessWidget {
     final volume = ((device.actualVolume ?? device.volume.level) * 100).round();
     final follow = !device.isSource && device.volume.mode == VolumeMode.follow;
     final muted = texts.labelSmall?.copyWith(color: colors.onSurfaceVariant);
+    final speaker = device.stats?.outputDevice ?? '';
+    final keepAwake = device.isSource
+        ? null
+        : Tooltip(
+            message: '静音时播放听不见的低频信号，防止${speaker.isEmpty ? '' : '「$speaker」'}自动关机；校准时暂停',
+            child: LitButton(
+              label: '音箱保活',
+              on: device.keepSpeakerAwake ?? false,
+              onPressed: device.online && device.keepSpeakerAwake != null && !calibrating
+                  ? () => _command(Command.keepSpeakerAwake, {
+                      'endpoint': device.stats!.outputEndpoint,
+                      'on': !device.keepSpeakerAwake!,
+                    })
+                  : null,
+            ),
+          );
+    // 与音箱保活同行时收成图标按键
+    final blackout = switch (device.blackout) {
+      null => null,
+      final bool on when keepAwake == null => LitButton(
+        label: on ? '退出黑屏' : '黑屏',
+        icon: Icons.bedtime_outlined,
+        on: on,
+        onPressed: () => _blackout(!on),
+      ),
+      final bool on => Tooltip(
+        message: on ? '退出黑屏' : '黑屏',
+        child: LitButton(label: '', icon: Icons.bedtime_outlined, on: on, onPressed: () => _blackout(!on)),
+      ),
+    };
     return WindowSurface(
       child: AnimatedOpacity(
         duration: const Duration(milliseconds: 200),
@@ -243,20 +273,19 @@ class ChannelStrip extends StatelessWidget {
                         onSteps: (steps) => _command(Command.trim, {'deltaUs': steps * _offsetStep}),
                       ),
               ),
-              if (blackoutRow)
+              if (buttonRow)
                 Padding(
                   padding: const EdgeInsets.fromLTRB(10, 0, 10, 12),
                   child: SizedBox(
                     height: 34,
-                    child: switch (device.blackout) {
-                      null => null,
-                      final on => LitButton(
-                        label: on ? '退出黑屏' : '黑屏',
-                        icon: Icons.bedtime_outlined,
-                        on: on,
-                        onPressed: () => _blackout(!on),
-                      ),
-                    },
+                    child: Row(
+                      spacing: 6,
+                      children: [
+                        if (keepAwake != null) Expanded(child: keepAwake),
+                        if (blackout != null)
+                          if (keepAwake == null) Expanded(child: blackout) else SizedBox(width: 34, child: blackout),
+                      ],
+                    ),
                   ),
                 ),
             ],

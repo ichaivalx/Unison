@@ -68,6 +68,7 @@ class ConsoleClient implements Console {
   bool? _receiverOn = false;
   String? _receiverHost;
   int? _offsetUs;
+  bool? _keepAwake;
   double? _targetVolume;
 
   int _startedAt = 0;
@@ -233,6 +234,15 @@ class ConsoleClient implements Console {
             }
             if (stale()) return;
           }
+          if (message['keepAwake'] case final bool on when on != _keepAwake) {
+            try {
+              await UnisonNative.setReceiverKeepAwake(on);
+              if (_receiverOn == true) _keepAwake = on;
+            } catch (_) {
+              _keepAwake = null;
+            }
+            if (stale()) return;
+          }
         }
       } else if (_receiverOn != false) {
         await _stopReceiver();
@@ -280,6 +290,7 @@ class ConsoleClient implements Console {
     _receiverOn = false;
     _receiverHost = null;
     _offsetUs = null;
+    _keepAwake = null;
   }
 
   void _onStats(ReceiverStats stats) {
@@ -334,6 +345,7 @@ class ConsoleClient implements Console {
       'volume': _volume,
       'receiving': _receiverOn,
       'offsetUs': _offsetUs,
+      'keepAwake': _keepAwake,
       'appliedVolume': _targetVolume,
       'blackout': Blackout.active.value,
     });

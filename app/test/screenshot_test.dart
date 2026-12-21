@@ -198,6 +198,7 @@ ConsoleState _state() => ConsoleState(
       actualVolume: 0.55,
       stats: _stats(clockReady: true, errorUs: 120),
       blackout: false,
+      keepSpeakerAwake: false,
     ),
     DeviceView(
       id: 'phone',
@@ -211,6 +212,7 @@ ConsoleState _state() => ConsoleState(
       volume: const VolumeSetting(mode: VolumeMode.independent, offset: 0, level: 0.4),
       actualVolume: 0.4,
       stats: _stats(clockReady: false, errorUs: 0),
+      keepSpeakerAwake: true,
     ),
     const DeviceView(
       id: 'speaker',

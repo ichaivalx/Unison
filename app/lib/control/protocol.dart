@@ -13,7 +13,7 @@ abstract final class Protocol {
   static const app = 'unison';
 
   /// 控制协议版本，两端不同时不建立连接
-  static const version = 3;
+  static const version = 4;
 
   static String encode(Map<String, Object?> message) => jsonEncode(message);
 
@@ -50,10 +50,10 @@ abstract final class MessageType {
   /// 音源 → 设备：控制台的全部状态
   static const state = 'state';
 
-  /// 音源 → 设备：本机应处的接收状态、偏移与音量
+  /// 音源 → 设备：本机应处的接收状态、偏移、音箱保活与音量
   static const apply = 'apply';
 
-  /// 设备 → 音源：本机接收状态、统计与实际音量
+  /// 设备 → 音源：本机接收状态、统计、音箱保活与实际音量
   static const report = 'report';
 
   /// 设备 → 音源：用户在本机调整了音量（如按音量键）
@@ -87,4 +87,7 @@ abstract final class Command {
 
   /// 校准时临时提高音量：`on` 开关，`level` 目标音量（0~1）
   static const boost = 'boost';
+
+  /// 设备 `id` 的出声端 `endpoint` 开启（`on` 为 true）或关闭音箱保活
+  static const keepSpeakerAwake = 'keepSpeakerAwake';
 }

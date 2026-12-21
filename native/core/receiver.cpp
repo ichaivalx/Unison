@@ -122,6 +122,43 @@ void sendMessage(Socket s, const sockaddr_in& address, const std::vector<uint8_t
 bool sameAddress(const sockaddr_in& a, const sockaddr_in& b) {
     return a.sin_addr.s_addr == b.sin_addr.s_addr && a.sin_port == b.sin_port;
 }
+
+// 节目安静满 2 秒后淡入约 −30 dBFS 的 20 Hz 正弦，节目超过该幅度即淡出；逐帧判断，与回调块大小无关。
+// 只叠加到节目上、不改动节目，增量限制在剩余余量内，淡出期间也不新增削波。
+struct StandbyTone {
+    static constexpr double kHz = 20, kAmplitude = 0.032, kQuietSeconds = 2, kFadeInSeconds = 0.25, kFadeOutSeconds = 0.05;
+    double quietSeconds = 0;
+    double phase = 0;
+    double gain = 0;
+
+    void mix(float* stereo, int frames, int deviceRate, bool enabled) {
+        if (!enabled && gain == 0) {
+            quietSeconds = 0;
+            return;
+        }
+        constexpr double twoPi = 2 * 3.14159265358979323846;
+        const double frameSeconds = 1.0 / deviceRate;
+        const double rise = 1 / (kFadeInSeconds * deviceRate), fall = 1 / (kFadeOutSeconds * deviceRate);
+        const double advance = twoPi * kHz / deviceRate;
+        for (int i = 0; i < frames; ++i) {
+            float& left = stereo[i * 2];
+            float& right = stereo[i * 2 + 1];
+            const double peak = std::max(std::abs(left), std::abs(right));
+            if (peak > kAmplitude) quietSeconds = 0;
+            else if (quietSeconds < kQuietSeconds) quietSeconds += frameSeconds;
+            const double target = enabled && quietSeconds >= kQuietSeconds ? 1 : 0;
+            gain = gain < target ? std::min(target, gain + rise) : std::max(target, gain - fall);
+            if (gain > 0) {
+                const double limit = std::max(0.0, 1 - peak);
+                const auto delta = static_cast<float>(std::clamp(gain * kAmplitude * std::sin(phase), -limit, limit));
+                left += delta;
+                right += delta;
+                phase += advance;
+                if (phase >= twoPi) phase -= twoPi;
+            }
+        }
+    }
+};
 }  // namespace
 
 struct Receiver::State {
@@ -192,6 +229,8 @@ struct Receiver::State {
     bool hasOutputLatency = false;
     double outputLatencyUs = 0;
     double kernelScale = 1;
+    bool keepAwake = false;
+    StandbyTone standbyTone;
 #ifdef _WIN32
     bool winsock = false;
 #endif
@@ -546,6 +585,8 @@ bool Receiver::start(const std::string& sourceIp) {
         s.realTimestamp = false;
         s.hasOutputLatency = false;
         s.outputLatencyUs = 0;
+        s.keepAwake = false;
+        s.standbyTone = StandbyTone{};
     }
     if (s.fixedSource) {
         sockaddr_in address{};
@@ -590,6 +631,11 @@ void Receiver::setOffsetMs(float ms) {
     state_->userOffsetUs = ms * 1000.0;
 }
 
+void Receiver::setKeepAwake(bool on) {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    state_->keepAwake = on;
+}
+
 void Receiver::resetOutputTiming() {
     auto& s = *state_;
     std::lock_guard<std::mutex> lock(s.mutex);
@@ -599,6 +645,8 @@ void Receiver::resetOutputTiming() {
     s.errorUs = s.integral = s.correction = 0;
     s.hasOutputLatency = false;
     s.outputLatencyUs = 0;
+    // 新输出重新等待安静；流重建、音源离线不打断保活。
+    s.standbyTone = StandbyTone{};
 }
 
 void Receiver::addXruns(uint32_t count) { state_->xruns.fetch_add(count); }
@@ -619,31 +667,35 @@ void Receiver::render(float* stereo, int frames, int deviceRate, int64_t firstFr
         const double alpha = duration / (0.25 + duration);
         s.outputLatencyUs += alpha * (latency - s.outputLatencyUs);
     }
-    if (!s.running.load() || !s.clockReady || !s.haveAudio) return;
-    double desired = firstFrameUs + s.clockOffset - s.userOffsetUs;
-    if (!s.reading) {
-        s.readTime = desired;
-        s.reading = true;
-        s.errorUs = s.integral = s.correction = 0;
-    } else {
-        double alpha = duration / (0.25 + duration);
-        s.errorUs += alpha * ((desired - s.readTime) - s.errorUs);
-        if (std::abs(s.errorUs) > 20'000) {
+    if (!s.running.load()) return;
+    if (s.clockReady && s.haveAudio) {
+        double desired = firstFrameUs + s.clockOffset - s.userOffsetUs;
+        if (!s.reading) {
             s.readTime = desired;
+            s.reading = true;
             s.errorUs = s.integral = s.correction = 0;
-            ++s.relocations;
         } else {
-            s.integral = std::clamp(s.integral + s.errorUs * 1e-6 * duration, -0.08, 0.08);
-            s.correction = std::clamp(0.18 * s.errorUs * 1e-6 + 0.025 * s.integral, -0.003, 0.003);
+            double alpha = duration / (0.25 + duration);
+            s.errorUs += alpha * ((desired - s.readTime) - s.errorUs);
+            if (std::abs(s.errorUs) > 20'000) {
+                s.readTime = desired;
+                s.errorUs = s.integral = s.correction = 0;
+                ++s.relocations;
+            } else {
+                s.integral = std::clamp(s.integral + s.errorUs * 1e-6 * duration, -0.08, 0.08);
+                s.correction = std::clamp(0.18 * s.errorUs * 1e-6 + 0.025 * s.integral, -0.003, 0.003);
+            }
         }
+        s.kernelScale = std::min(1.0, static_cast<double>(deviceRate) / kSampleRate);
+        double step = 1e6 / deviceRate * (1.0 + s.correction);
+        for (int i = 0; i < frames; ++i) {
+            s.sample(s.readTime, stereo[i * 2], stereo[i * 2 + 1]);
+            s.readTime += step;
+        }
+        s.bufferMs = s.packets.empty() ? 0 : std::max(0.0, (s.packets.rbegin()->first.first + kPacketUs - s.readTime) / 1000.0);
     }
-    s.kernelScale = std::min(1.0, static_cast<double>(deviceRate) / kSampleRate);
-    double step = 1e6 / deviceRate * (1.0 + s.correction);
-    for (int i = 0; i < frames; ++i) {
-        s.sample(s.readTime, stereo[i * 2], stereo[i * 2 + 1]);
-        s.readTime += step;
-    }
-    s.bufferMs = s.packets.empty() ? 0 : std::max(0.0, (s.packets.rbegin()->first.first + kPacketUs - s.readTime) / 1000.0);
+    // 无时钟、无音频、音源静默或丢包时同样生效。
+    s.standbyTone.mix(stereo, frames, deviceRate, s.keepAwake);
 }
 
 std::string Receiver::statsJson() {

@@ -7,6 +7,7 @@ uint64_t receiverId();
 bool start(const std::string& source);
 void stop();
 void offset(int64_t us);
+void keepAwake(bool on);
 std::string stats();
 struct OutputDevice { std::string id, name; };
 std::vector<OutputDevice> devices();

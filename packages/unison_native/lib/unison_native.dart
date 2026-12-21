@@ -254,6 +254,8 @@ abstract final class UnisonNative {
   static Future<void> startReceiver({required String sourceHost}) => _call<void>('startReceiver', {'sourceHost': sourceHost});
   static Future<void> stopReceiver() => _call<void>('stopReceiver');
   static Future<void> setReceiverOffsetUs(int offsetUs) => _call<void>('setReceiverOffsetUs', offsetUs);
+  /// 接收端在输出静音时混入听不见的低频信号，防止音箱自动关机；每次开始接收后为关。
+  static Future<void> setReceiverKeepAwake(bool on) => _call<void>('setReceiverKeepAwake', on);
   static Stream<ReceiverStats> get receiverStats => _stream('receiver').map((dynamic e) => ReceiverStats(
     running: e['running'] == true, sourceHost: (e['sourceHost'] as String?)?.isEmpty == true ? null : e['sourceHost'] as String?, clockReady: e['clockReady'] == true,
     syncErrorUs: (e['syncErrorUs'] as num?)?.round() ?? 0, bufferUs: (e['bufferUs'] as num?)?.round() ?? 0,

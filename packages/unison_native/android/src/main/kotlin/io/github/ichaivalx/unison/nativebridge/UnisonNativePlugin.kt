@@ -52,6 +52,7 @@ class UnisonNativePlugin : FlutterPlugin, MethodChannel.MethodCallHandler, Event
                 "startReceiver" -> NativeRuntime.startReceiver(args.getString("sourceHost"))
                 "stopReceiver" -> NativeRuntime.stopReceiver()
                 "setReceiverOffsetUs" -> NativeRuntime.background { ReceiverEngine.setOffsetUs((call.arguments as Number).toLong()); null }
+                "setReceiverKeepAwake" -> NativeRuntime.background { ReceiverEngine.setKeepAwake(call.arguments == true); null }
                 "volume" -> CompletableFuture.completedFuture(NativeRuntime.volume())
                 "setVolume" -> NativeRuntime.background { NativeRuntime.setVolume((call.arguments as Number).toDouble()); null }
                 "sourceAvailable" -> NativeRuntime.root("available").exceptionally { false }

@@ -370,6 +370,7 @@ void stop() {
     networkReceiver.stop();
 }
 void offset(int64_t us) { networkReceiver.setOffsetUs(us); }
+void keepAwake(bool on) { networkReceiver.setKeepAwake(on); }
 std::string stats() {
     // 与重建输出时“先清端点、再清延迟”的顺序配合，在同一把锁内读取延迟与端点，避免旧延迟配到新端点。
     std::lock_guard<std::mutex> lock(settingsMutex);

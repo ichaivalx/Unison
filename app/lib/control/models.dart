@@ -137,6 +137,7 @@ class DeviceView {
     required this.actualVolume,
     required this.stats,
     this.blackout,
+    this.keepSpeakerAwake,
   });
 
   final String id;
@@ -162,6 +163,9 @@ class DeviceView {
   /// 在线且支持黑屏的设备当前是否黑屏；其他设备为 null
   final bool? blackout;
 
+  /// 当前出声端是否开启音箱保活；无出声端时为 null
+  final bool? keepSpeakerAwake;
+
   Map<String, Object?> toJson() => {
     'id': id,
     'name': name,
@@ -175,6 +179,7 @@ class DeviceView {
     'actualVolume': actualVolume,
     'stats': stats == null ? null : statsToJson(stats!),
     'blackout': blackout,
+    'keepSpeakerAwake': keepSpeakerAwake,
   };
 
   static DeviceView fromJson(Map json) => DeviceView(
@@ -190,6 +195,7 @@ class DeviceView {
     actualVolume: (json['actualVolume'] as num?)?.toDouble(),
     stats: statsFromJson(json['stats']),
     blackout: json['blackout'] as bool?,
+    keepSpeakerAwake: json['keepSpeakerAwake'] as bool?,
   );
 }
 
