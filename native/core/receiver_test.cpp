@@ -188,22 +188,23 @@ int main() {
         return condition();
     };
     auto needs = [&] { return receiver.needsOutput(); };
-    // 需要输出：非全零的包立即需要，其本机播放期限过去满 1 秒后不再需要；PING/PONG 与全零的包不算。
+    // 需要输出：非全零的包立即需要，其本机播放期限过去满 1 秒后不再需要；PING/PONG 与全零的包不算，
+    // 全零的包也不延长已有需求。只有一个采样非零的包同样算。
     drain();
     if (!receiver.start("127.0.0.1") || subscribedId() != id) return 30;
     synchronizeClock();
     receiver.setOffsetUs(0);
     if (needs()) { std::cerr << "Output needed before audio\n"; return 31; }
-    {
-        std::array<unsigned char, 988> silent = audio;
-        std::fill(silent.begin() + 28, silent.end(), 0);
-        put(silent.data() + 8, 2990, 4); put(silent.data() + 12, unison::monotonicUs() + 50'000, 8); send(silent);
-        if (waitUntil(needs, 200'000)) { std::cerr << "Zero packet needed output\n"; return 35; }
-    }
-    for (int i = 0; i < 480; ++i) put(audio.data() + 28 + 2 * i, 1000, 2);
+    std::array<unsigned char, 988> silent = audio;
+    std::fill(silent.begin() + 28, silent.end(), 0);
+    put(silent.data() + 8, 2990, 4); put(silent.data() + 12, unison::monotonicUs() + 50'000, 8); send(silent);
+    if (waitUntil(needs, 200'000)) { std::cerr << "Zero packet needed output\n"; return 35; }
     for (int round = 0; round < 2; ++round) {
         const int64_t lastPlay = unison::monotonicUs() + 50'000;
+        for (int i = 0; i < 480; ++i) put(audio.data() + 28 + 2 * i, round ? 1000 : 0, 2);
+        if (!round) put(audio.data() + 28 + 2 * 479, static_cast<uint16_t>(int16_t{-1}), 2);
         put(audio.data() + 8, 3000 + round, 4); put(audio.data() + 12, lastPlay, 8); send(audio);
+        if (round) { put(silent.data() + 8, 3010, 4); put(silent.data() + 12, lastPlay + 2'000'000, 8); send(silent); }
         if (!waitUntil(needs, 200'000)) { std::cerr << "Audio did not need output\n"; return 32; }
         std::this_thread::sleep_for(std::chrono::microseconds(std::max<int64_t>(0, lastPlay + 505'000 - unison::monotonicUs())));
         if (!needs()) { std::cerr << "Output released within 1s after deadline\n"; return 33; }

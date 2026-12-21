@@ -39,10 +39,11 @@ public:
         manager = std::thread([this] {
             while (active.load()) {
                 if (rebuild.exchange(false)) closeStream();
-                const bool failed = !stream && !openStream();
-                if (stream) manage();
+                bool ok = stream || openStream();
+                if (stream) ok = manage();
                 std::unique_lock<std::mutex> guard(waitMutex);
-                wake.wait_for(guard, std::chrono::milliseconds(failed ? 500 : 10), [this] {
+                // 开流或启动失败时放慢重试
+                wake.wait_for(guard, std::chrono::milliseconds(ok ? 10 : 500), [this] {
                     return !active.load() || rebuild.load();
                 });
             }
@@ -62,6 +63,8 @@ public:
     }
 
     std::string stats() {
+        // 先读出声设备再读输出延迟：换设备时先作废延迟再改设备，这样不会报出新设备配旧延迟。
+        const int deviceId = outputDeviceId.load();
         bool open = outputOpen.load();
         int sharing = outputSharing.load(), performance = outputPerformance.load(), usage = outputUsage.load();
         std::string sharingName = sharing == AAUDIO_SHARING_MODE_SHARED ? "SHARED" :
@@ -75,7 +78,7 @@ public:
         json.pop_back();
         return json + ",\"outputOpen\":" + (open ? "true" : "false") +
             ",\"outputRate\":" + std::to_string(outputRate.load()) +
-            ",\"outputDeviceId\":" + std::to_string(outputDeviceId.load()) +
+            ",\"outputDeviceId\":" + std::to_string(deviceId) +
             ",\"outputFramesWritten\":" + std::to_string(outputFramesWritten.load()) +
             ",\"outputSharingMode\":\"" + (open ? sharingName : "-") + "\"" +
             ",\"outputPerformanceMode\":\"" + (open ? performanceName : "-") + "\"" +
@@ -87,36 +90,36 @@ private:
     // （如蓝牙 A2DP）挂起，停稳后关掉并备好下一条。同一条流停后再启动时，系统按旧位置累计的时间戳帧位置
     // 会多算停流时缓冲里的帧，之后的时间戳要么被拒、要么偏早，所以不复用。迟滞由核心负责。
     // 这一轮还没有实测输出延迟时不停，否则音源无法为这台设备排程，下一轮也只能静音等待。过渡状态中不发命令。
-    void manage() {
+    // 返回假表示启动失败。
+    bool manage() {
         aaudio_stream_state_t state = AAUDIO_STREAM_STATE_UNINITIALIZED;
         // 未启动或停流期间没有回调，系统断开流时不会触发 error 回调，这里发现后重建；查询出错同样说明流已不可用。
         if (AAudioStream_waitForStateChange(stream, AAUDIO_STREAM_STATE_UNKNOWN, &state, 0) != AAUDIO_OK ||
             state == AAUDIO_STREAM_STATE_DISCONNECTED) {
             closeStream();
-            return;
+            return true;
+        }
+        // 路由变化可以不断流：每次都核对出声设备。备用流没有回调在跑，当场认领新设备；输出中换了设备只关流
+        // （关流会等回调结束），作废延迟与改上报的设备留给下一条备用流打开时，随后冷启动。
+        if (state == AAUDIO_STREAM_STATE_OPEN) {
+            claimDevice();
+        } else if (AAudioStream_getDeviceId(stream) != latencyDeviceId) {
+            closeStream();
+            return true;
         }
         updateXruns();
         const bool needed = receiver.needsOutput();
         if (needed && !traceNeeded) UNISON_TRACE("need t=%lld", static_cast<long long>(unison::monotonicUs()));  // 临时
         traceNeeded = needed;  // 临时
-        if (state == AAUDIO_STREAM_STATE_OPEN) {
-            if (needed) startRun();
-            return;
-        }
+        if (state == AAUDIO_STREAM_STATE_OPEN) return !needed || startRun();
         if (state == AAUDIO_STREAM_STATE_STOPPED) {
             closeStream();
-            return;
+            return true;
         }
-        if (state != AAUDIO_STREAM_STATE_STARTED) return;
-        // 启动后出声设备与本轮开始时不同：放弃已测延迟，换新流冷启动
-        if (verifyDevice) {
-            UNISON_TRACE("started t=%lld", static_cast<long long>(unison::monotonicUs()));  // 临时
-            verifyDevice = false;
-            if (AAudioStream_getDeviceId(stream) != runDeviceId) {
-                haveMeasuredLatency.store(false);
-                closeStream();
-                return;
-            }
+        if (state != AAUDIO_STREAM_STATE_STARTED) return true;
+        if (traceStartedRun != run) {  // 临时
+            traceStartedRun = run;
+            UNISON_TRACE("started t=%lld", static_cast<long long>(unison::monotonicUs()));
         }
         int64_t frame = 0, timeNs = 0;
         auto result = AAudioStream_getTimestamp(stream, CLOCK_MONOTONIC, &frame, &timeNs);
@@ -137,17 +140,24 @@ private:
             UNISON_TRACE("stop t=%lld", static_cast<long long>(unison::monotonicUs()));  // 临时
             if (AAudioStream_requestStop(stream) != AAUDIO_OK) closeStream();
         }
+        return true;
     }
 
-    // 启动备好的流，开始一轮输出。同一出声设备此前测过输出延迟时，本轮从首次回调起按该延迟推算发声时刻，
-    // 不再静音等待，见到本轮实测时间戳后改用实测；否则清空已测延迟，静音等待实测时间戳。
-    void startRun() {
-        runDeviceId = AAudioStream_getDeviceId(stream);
-        const bool warm = haveMeasuredLatency.load() && runDeviceId == latencyDeviceId;
-        if (!warm) {
-            haveMeasuredLatency.store(false);
-            latencyDeviceId = runDeviceId;
-        }
+    // 只对没有回调在跑的备用流调用：出声设备与已测延迟所属的设备不同时，让旧延迟作废（含核心上报的那份）
+    // 后再改上报的设备，保证上报的设备与延迟成对。同设备换流保留已测延迟。
+    void claimDevice() {
+        const int device = AAudioStream_getDeviceId(stream);
+        if (device == latencyDeviceId) return;
+        latencyDeviceId = device;
+        haveMeasuredLatency.store(false);
+        receiver.resetOutputTiming();
+        outputDeviceId.store(device);
+    }
+
+    // 启动备好的流，开始一轮输出；返回是否启动成功。此前在这个出声设备上测过输出延迟时，本轮从首次回调起
+    // 按该延迟推算发声时刻，不再静音等待，见到本轮实测时间戳后改用实测；否则静音等待实测时间戳。
+    bool startRun() {
+        const bool warm = haveMeasuredLatency.load();
         {
             std::lock_guard<std::mutex> lock(timestampMutex);
             stampValid = false;
@@ -160,8 +170,9 @@ private:
         runStartedAtUs.store(unison::monotonicUs());
         UNISON_TRACE("resume t=%lld warm=%d latencyUs=%.0f", static_cast<long long>(runStartedAtUs.load()),  // 临时
             warm ? 1 : 0, measuredLatencyUs.load());
-        verifyDevice = true;
-        if (AAudioStream_requestStart(stream) != AAUDIO_OK) closeStream();
+        if (AAudioStream_requestStart(stream) == AAUDIO_OK) return true;
+        closeStream();
+        return false;
     }
 
     std::string sourceHost;
@@ -182,9 +193,8 @@ private:
     std::atomic<int64_t> runStartedAtUs{0};
     int streamXruns = 0;
     AAudioStream* stream = nullptr;
-    // 仅管理线程使用：本轮启动时的出声设备、是否待核对，已测输出延迟所属的出声设备
-    int runDeviceId = 0, latencyDeviceId = 0;
-    bool verifyDevice = false;
+    // 仅管理线程使用：已测输出延迟所属的出声设备
+    int latencyDeviceId = 0;
     // 以下由 timestampMutex 保护：最近的实测时间戳及其是否有效，本轮的序号、是否可按历史延迟推算及该延迟
     bool stampValid = false;
     int64_t stampFrame = 0, stampTimeNs = 0;
@@ -199,7 +209,7 @@ private:
     int64_t anchorFrames = 0, anchorUs = 0;
     // 临时：验证日志的状态
     bool traceNeeded = false;
-    uint64_t traceStampRun = 0, traceCallbackRun = 0, traceAudioRun = 0, traceAnchorRun = 0;
+    uint64_t traceStampRun = 0, traceCallbackRun = 0, traceAudioRun = 0, traceAnchorRun = 0, traceStartedRun = 0;
 
     static aaudio_data_callback_result_t audioCallback(AAudioStream* stream, void* user,
                                                        void* audio, int32_t frames) {
@@ -282,7 +292,6 @@ private:
 
     // 打开一条流备用，不启动；打不开时出声设备记为未知。
     bool openStream() {
-        verifyDevice = false;
         AAudioStreamBuilder* builder = nullptr;
         if (AAudio_createStreamBuilder(&builder) != AAUDIO_OK) { outputDeviceId.store(0); return false; }
         AAudioStreamBuilder_setDirection(builder, AAUDIO_DIRECTION_OUTPUT);
@@ -308,6 +317,7 @@ private:
         AAudioStream_setBufferSizeInFrames(stream, AAudioStream_getFramesPerBurst(stream) * 4);
         outputRate.store(AAudioStream_getSampleRate(stream));
         streamXruns = 0;
+        claimDevice();
         updateOutputStats();
         outputOpen.store(true);
         return true;

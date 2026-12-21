@@ -64,8 +64,10 @@ class _Peer {
     this.volume = VolumeSetting.initial,
     Map<String, _Endpoint>? endpoints,
     Map<String, int>? keepAwakeEndpoints,
+    Map<String, int>? latencyEndpoints,
   }) : endpoints = endpoints ?? {},
-       keepAwakeEndpoints = keepAwakeEndpoints ?? {};
+       keepAwakeEndpoints = keepAwakeEndpoints ?? {},
+       latencyEndpoints = latencyEndpoints ?? {};
 
   final String id;
   String name;
@@ -78,6 +80,10 @@ class _Peer {
 
   /// 开启音箱保活的出声端 key → 间隔（秒）；关闭即移除。不在延迟档案里，校准重建或撤销档案时不受影响
   Map<String, int> keepAwakeEndpoints;
+
+  /// 各出声端 key → 上次采用的系统输出延迟（微秒）。接收端刚开始接收、尚未测出延迟时据此切换出声端
+  /// 并排程。同样不在延迟档案里，校准重建或撤销档案时不受影响
+  Map<String, int> latencyEndpoints;
 
   Connection? connection;
   int? receiverId;
@@ -124,6 +130,7 @@ class _Peer {
     'volume': volume.toJson(),
     'endpoints': {for (final MapEntry(:key, :value) in endpoints.entries) key: value.toJson()},
     'keepAwakeEndpoints': keepAwakeEndpoints,
+    'latencyEndpoints': latencyEndpoints,
   };
 
   static _Peer fromJson(String id, Map json) => _Peer(
@@ -141,6 +148,11 @@ class _Peer {
       if (json['keepAwakeEndpoints'] case final Map stored)
         for (final MapEntry(:key, :value) in stored.entries)
           if (key is String && value is int && value > 0) key: value,
+    },
+    latencyEndpoints: {
+      if (json['latencyEndpoints'] case final Map stored)
+        for (final MapEntry(:key, :value) in stored.entries)
+          if (key is String && value is int) key: value,
     },
   );
 }
@@ -444,7 +456,8 @@ class SourceService implements Console {
     }
   }
 
-  /// 统一更新接收端的当前出声端与保持延迟；出声端变化时清空稳定计时，排程冻结期间并记录该设备
+  /// 统一更新接收端的当前出声端与保持延迟；出声端变化时清空稳定计时，排程冻结期间并记录该设备。
+  /// 采用的延迟有变化时记到该出声端并保存
   void _setEndpoint(_Peer peer, String? key, int? latencyUs) {
     if (peer.endpointKey != key) {
       if (_planFrozen) _endpointChanged.add(peer.id);
@@ -453,11 +466,16 @@ class SourceService implements Console {
     peer
       ..endpointKey = key
       ..heldLatencyUs = latencyUs;
+    if (key != null && latencyUs != null && peer.latencyEndpoints[key] != latencyUs) {
+      peer.latencyEndpoints[key] = latencyUs;
+      _savePeers();
+    }
   }
 
-  /// 按回报更新接收端的当前出声端及其保持的系统输出延迟。接收中而出声端为空或延迟暂时未知
-  /// （输出流重建、尚无渲染样本）时沿用上一组出声端与延迟，等延迟就绪再切换；排程冻结期间
-  /// 只要上报的出声端与当前不同，即使延迟尚未就绪也记为已切换
+  /// 按回报更新接收端的当前出声端及其保持的系统输出延迟。接收中而出声端为空时沿用上一组出声端与延迟；
+  /// 换到的出声端延迟暂时未知（刚开始接收、输出流重建、尚无渲染样本）时改用该出声端上次采用的延迟，
+  /// 也没有时沿用上一组，等延迟就绪再切换；排程冻结期间只要上报的出声端与当前不同，即使延迟尚未就绪
+  /// 也记为已切换
   void _updateEndpoint(_Peer peer) {
     final stats = peer.stats;
     if (!peer.receive || stats == null || !stats.running) {
@@ -469,8 +487,9 @@ class SourceService implements Console {
     final latency = stats.outputLatencyUs;
     if (peer.endpointKey != key) {
       if (_planFrozen) _endpointChanged.add(peer.id);
-      if (latency == null) return;
-      _setEndpoint(peer, key, latency);
+      final adopted = latency ?? peer.latencyEndpoints[key];
+      if (adopted == null) return;
+      _setEndpoint(peer, key, adopted);
     } else if (latency != null) {
       final held = peer.heldLatencyUs;
       if (held == null || (latency - held).abs() > _latencyHoldUs) {
