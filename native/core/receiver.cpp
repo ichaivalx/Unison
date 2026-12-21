@@ -126,12 +126,14 @@ bool sameAddress(const sockaddr_in& a, const sockaddr_in& b) {
 // 最后一个非全零音频包的播放期限过去后仍需要输出的时间。
 constexpr int64_t kIdleHoldUs = 1'000'000;
 
-// 音箱保活脉冲：开启时，上次有效信号（超过幅度的节目，或一次播完的脉冲）之后满一个间隔即到期；到期后从真正
-// 渲染出来起按已生成帧数播放 3 秒约 −30 dBFS 的 20 Hz 正弦。节目超过该幅度即淡出并重新计时。
+// 音箱保活脉冲：开启时，上次有效信号（超过脉冲幅度的节目，或一次播完的脉冲）之后满一个间隔即到期；到期后从
+// 真正渲染出来起按已生成帧数播放 4 秒约 −14 dBFS 的 20 Hz 正弦：0.5 秒升余弦淡入、3 秒满幅、0.5 秒升余弦淡出。
+// 幅度要够上音箱认作"有内容"的门槛（实测一款音箱对 20 Hz 在 −25 到 −20 dBFS 之间），否则输出结束后音箱
+// 会停在出底噪的状态；淡变要慢，否则这个幅度下能听到爆音。节目超过该幅度即按同样的淡出收尾并重新计时。
 // 到期时刻按单调时钟保存，与振荡器状态分开：停流、恢复、输出重建、换源都不改动它。
 // 只叠加到节目上、不改动节目，增量限制在剩余余量内，淡出期间也不新增削波。
 struct KeepAwake {
-    static constexpr double kHz = 20, kAmplitude = 0.032, kPulseSeconds = 3, kFadeInSeconds = 0.25, kFadeOutSeconds = 0.05;
+    static constexpr double kHz = 20, kAmplitude = 0.2, kPulseSeconds = 4, kFadeInSeconds = 0.5, kFadeOutSeconds = 0.5;
     int64_t intervalUs = 0;
     int64_t dueUs = 0;
     bool haveSignal = false;
@@ -139,7 +141,8 @@ struct KeepAwake {
     bool pulsing = false;
     int64_t pulseFrames = 0;
     double phase = 0;
-    double gain = 0;
+    // 淡变进度 0..1，按升余弦换算成增益
+    double ramp = 0;
 
     void setInterval(int64_t us, int64_t now) {
         const int64_t previous = intervalUs;
@@ -158,20 +161,20 @@ struct KeepAwake {
         dueUs = now + intervalUs;
     }
     bool due(int64_t now) const { return intervalUs > 0 && now >= dueUs; }
-    bool sounding() const { return pulsing || gain > 0; }
+    bool sounding() const { return pulsing || ramp > 0; }
     // 振荡器从静音重新开始；未播完的脉冲作废，到期时刻不变，仍到期时重新完整播放。
     void resetOscillator() {
         pulsing = false;
         pulseFrames = 0;
-        phase = gain = 0;
+        phase = ramp = 0;
     }
 
     void mix(float* stereo, int frames, int deviceRate, int64_t now) {
         bool program = false;
         for (int i = 0; i < frames * 2 && !program; ++i) program = std::abs(stereo[i]) > kAmplitude;
         if (program) signal(now);
-        if (!pulsing && gain == 0 && !due(now)) return;
-        constexpr double twoPi = 2 * 3.14159265358979323846;
+        if (!pulsing && ramp == 0 && !due(now)) return;
+        constexpr double pi = 3.14159265358979323846, twoPi = 2 * pi;
         const double rise = 1 / (kFadeInSeconds * deviceRate), fall = 1 / (kFadeOutSeconds * deviceRate);
         const double advance = twoPi * kHz / deviceRate;
         const auto total = static_cast<int64_t>(std::llround(kPulseSeconds * deviceRate));
@@ -181,14 +184,15 @@ struct KeepAwake {
             float& right = stereo[i * 2 + 1];
             const double peak = std::max(std::abs(left), std::abs(right));
             if (peak > kAmplitude) pulsing = false;
-            else if (!pulsing && gain == 0 && due(now)) {
+            else if (!pulsing && ramp == 0 && due(now)) {
                 pulsing = true;
                 pulseFrames = 0;
                 phase = 0;
             }
             const double target = pulsing && pulseFrames < total - fadeOut ? 1 : 0;
-            gain = gain < target ? std::min(target, gain + rise) : std::max(target, gain - fall);
-            if (gain > 0) {
+            ramp = ramp < target ? std::min(target, ramp + rise) : std::max(target, ramp - fall);
+            if (ramp > 0) {
+                const double gain = 0.5 - 0.5 * std::cos(pi * ramp);
                 const double limit = std::max(0.0, 1 - peak);
                 const auto delta = static_cast<float>(std::clamp(gain * kAmplitude * std::sin(phase), -limit, limit));
                 left += delta;
@@ -196,7 +200,7 @@ struct KeepAwake {
                 phase += advance;
                 if (phase >= twoPi) phase -= twoPi;
             }
-            if (pulsing && ++pulseFrames >= total && gain == 0) {
+            if (pulsing && ++pulseFrames >= total && ramp == 0) {
                 pulsing = false;
                 signal(now);
             }

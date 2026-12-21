@@ -265,7 +265,7 @@ int main() {
         for (size_t i = first; i < last; ++i) value = std::max(value, std::abs(samples[i]));
         return value;
     };
-    // 一次完整脉冲：20 Hz（按中段过零计）、幅度 0.032、左右相同，最后一个非零帧在 3 秒处
+    // 一次完整脉冲：20 Hz（按满幅段过零计）、幅度 0.2、左右相同，最后一个非零帧在 4 秒处
     auto pulse = [&](const std::vector<float>& tone, int rate) {
         const int frames = static_cast<int>(tone.size() / 2);
         int firstCrossing = -1, lastCrossing = -1, crossings = 0, lastSound = -1;
@@ -282,7 +282,7 @@ int main() {
         const float level = peak(tone);
         const double seconds = (lastSound + 1.0) / rate;
         std::cout << "keep-awake pulse: " << rate << "Hz output, level=" << level << ", frequency=" << hz << "Hz, length=" << seconds << "s\n";
-        return std::abs(level - 0.032f) <= 0.001f && std::abs(hz - 20) <= 0.1 && seconds > 2.99 && seconds <= 3.0 + 1.0 / rate;
+        return std::abs(level - 0.2f) <= 0.001f && std::abs(hz - 20) <= 0.1 && seconds > 3.99 && seconds <= 4.0 + 1.0 / rate;
     };
     auto sleepMs = [](int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); };
     {
@@ -294,10 +294,10 @@ int main() {
             receiver.setKeepAwakeIntervalSec(1);
             if (!needs()) { std::cerr << "Keep-awake not due after enabling\n"; return 21; }
             sleepMs(300);
-            if (!pulse(rendered(rate, 3.2), rate)) return 22;
+            if (!pulse(rendered(rate, 4.2), rate)) return 22;
             if (needs()) { std::cerr << "Output needed after pulse\n"; return 23; }
             sleepMs(1100);
-            if (!needs() || !pulse(rendered(rate, 3.2), rate)) { std::cerr << "Second pulse missing at " << rate << "Hz\n"; return 24; }
+            if (!needs() || !pulse(rendered(rate, 4.2), rate)) { std::cerr << "Second pulse missing at " << rate << "Hz\n"; return 24; }
             if (rate == 48000) receiver.stop();
         }
         // 恢复入口与 resetOutputTiming 不改到期时刻
@@ -309,7 +309,7 @@ int main() {
         // 播放中 resetOutputTiming：脉冲作废，仍到期，重新完整播放
         rendered(44100, 1);
         receiver.resetOutputTiming();
-        if (!needs() || !pulse(rendered(44100, 3.2), 44100)) { std::cerr << "Pulse not restarted after resetOutputTiming\n"; return 27; }
+        if (!needs() || !pulse(rendered(44100, 4.2), 44100)) { std::cerr << "Pulse not restarted after resetOutputTiming\n"; return 27; }
         // 改间隔：从上次有效信号起算
         receiver.setKeepAwakeIntervalSec(3);
         sleepMs(1200);
@@ -319,12 +319,12 @@ int main() {
         // 播放中关闭：淡出后为零
         rendered(44100, 1);
         receiver.setKeepAwakeIntervalSec(0);
-        rendered(44100, 0.06);
+        rendered(44100, 0.51);
         if (peak(rendered(44100, 1)) != 0 || needs()) { std::cerr << "Keep-awake after off\n"; return 38; }
         // 重新开启从上次有效信号起算：上次已过一个间隔则立即到期；刚播完则不到期（如重连时先关后开）
         receiver.setKeepAwakeIntervalSec(1);
         if (!needs()) { std::cerr << "Keep-awake not due after re-enabling\n"; return 39; }
-        if (!pulse(rendered(44100, 3.2), 44100)) return 46;
+        if (!pulse(rendered(44100, 4.2), 44100)) return 46;
         receiver.setKeepAwakeIntervalSec(0);
         receiver.setKeepAwakeIntervalSec(1);
         if (needs()) { std::cerr << "Keep-awake due right after re-enabling\n"; return 47; }
@@ -353,13 +353,13 @@ int main() {
         receiver.setKeepAwakeIntervalSec(1);
         int64_t play = unison::monotonicUs() + 300'000;
         const int64_t start = play;
-        sendRun(play, 60, 0);
-        sendRun(play, 40, 8192);
-        // 100 ms 无包 + 300 ms 全零包：脉冲在播；随后 200 ms 节目；之后无包
-        const auto quiet = rendered(48000, 0.4, start - 100'000, offset);
-        rendered(48000, 0.2, start + 300'000, offset);
-        const auto after = rendered(48000, 0.3, start + 500'000, offset);
-        if (std::abs(peak(quiet, 48000, 0.15, 0.38) - 0.032f) > 0.001f) { std::cerr << "Pulse missing over zero packets\n"; return 42; }
+        sendRun(play, 120, 0);
+        sendRun(play, 120, 8192);
+        // 100 ms 无包 + 600 ms 全零包：脉冲在播且已淡入到满幅；随后 600 ms 节目（长于脉冲淡出）；之后无包
+        const auto quiet = rendered(48000, 0.7, start - 100'000, offset);
+        rendered(48000, 0.6, start + 600'000, offset);
+        const auto after = rendered(48000, 0.3, start + 1'200'000, offset);
+        if (std::abs(peak(quiet, 48000, 0.6, 0.68) - 0.2f) > 0.001f) { std::cerr << "Pulse missing over zero packets\n"; return 42; }
         if (peak(after, 48000, 0.01) != 0) { std::cerr << "Pulse not interrupted by program\n"; return 43; }
         sleepMs(600);
         seq += 2;
@@ -371,8 +371,8 @@ int main() {
         seq += 2;
         play = std::max(play + 5'000, unison::monotonicUs() + 100'000);
         from = play;
-        sendRun(play, 60, 0);
-        if (std::abs(peak(rendered(48000, 0.3, from, offset), 48000, 0.25) - 0.032f) > 0.001f) {
+        sendRun(play, 140, 0);
+        if (std::abs(peak(rendered(48000, 0.7, from, offset), 48000, 0.6) - 0.2f) > 0.001f) {
             std::cerr << "Zero packets postponed the pulse\n";
             return 45;
         }
