@@ -1,7 +1,6 @@
 #include "unison/receiver.h"
 
 #include <aaudio/AAudio.h>
-#include <android/log.h>
 #include <jni.h>
 #include <algorithm>
 #include <atomic>
@@ -10,9 +9,6 @@
 #include <mutex>
 #include <thread>
 #include <time.h>
-
-// 临时：真机验证停流与恢复时序，验证后删除
-#define UNISON_TRACE(...) __android_log_print(ANDROID_LOG_INFO, "UnisonOutput", __VA_ARGS__)
 
 namespace {
 // 开流初期等待系统提供实测时间戳的最长时间；期间输出静音而不按推算位置渲染，避免高延迟输出开流爆音。
@@ -109,18 +105,12 @@ private:
         }
         updateXruns();
         const bool needed = receiver.needsOutput();
-        if (needed && !traceNeeded) UNISON_TRACE("need t=%lld", static_cast<long long>(unison::monotonicUs()));  // 临时
-        traceNeeded = needed;  // 临时
         if (state == AAUDIO_STREAM_STATE_OPEN) return !needed || startRun();
         if (state == AAUDIO_STREAM_STATE_STOPPED) {
             closeStream();
             return true;
         }
         if (state != AAUDIO_STREAM_STATE_STARTED) return true;
-        if (traceStartedRun != run) {  // 临时
-            traceStartedRun = run;
-            UNISON_TRACE("started t=%lld", static_cast<long long>(unison::monotonicUs()));
-        }
         int64_t frame = 0, timeNs = 0;
         auto result = AAudioStream_getTimestamp(stream, CLOCK_MONOTONIC, &frame, &timeNs);
         {
@@ -129,15 +119,9 @@ private:
             stampValid = result == AAUDIO_OK && frame > 0;
             stampFrame = frame;
             stampTimeNs = timeNs;
-            if (stampValid && traceStampRun != run) {  // 临时
-                traceStampRun = run;
-                UNISON_TRACE("timestamp t=%lld run=%llu stampUs=%lld frame=%lld", static_cast<long long>(unison::monotonicUs()),
-                    static_cast<unsigned long long>(run), static_cast<long long>(timeNs / 1000), static_cast<long long>(frame));
-            }
         }
         updateOutputStats();
         if (!needed && haveMeasuredLatency.load()) {
-            UNISON_TRACE("stop t=%lld", static_cast<long long>(unison::monotonicUs()));  // 临时
             if (AAudioStream_requestStop(stream) != AAUDIO_OK) closeStream();
         }
         return true;
@@ -169,8 +153,6 @@ private:
         if (warm) receiver.resumeOutput();
         else receiver.resetOutputTiming();
         runStartedAtUs.store(unison::monotonicUs());
-        UNISON_TRACE("resume t=%lld warm=%d latencyUs=%.0f startupUs=%.0f", static_cast<long long>(runStartedAtUs.load()),  // 临时
-            warm ? 1 : 0, measuredLatencyUs.load(), startupLatencyUs.load());
         if (AAudioStream_requestStart(stream) == AAUDIO_OK) return true;
         closeStream();
         return false;
@@ -213,9 +195,6 @@ private:
     int64_t anchorFrames = 0, anchorUs = 0;
     uint64_t firstCallbackRun = 0, startupRun = 0;
     int64_t firstCallbackUs = 0, firstCallbackFrames = 0;
-    // 临时：验证日志的状态
-    bool traceNeeded = false;
-    uint64_t traceStampRun = 0, traceCallbackRun = 0, traceAudioRun = 0, traceAnchorRun = 0, traceStartedRun = 0;
 
     static aaudio_data_callback_result_t audioCallback(AAudioStream* stream, void* user,
                                                        void* audio, int32_t frames) {
@@ -242,20 +221,9 @@ private:
             self.firstCallbackUs = now;
             self.firstCallbackFrames = written;
         }
-        if (self.traceCallbackRun != run) {  // 临时
-            self.traceCallbackRun = run;
-            UNISON_TRACE("callback t=%lld run=%llu written=%lld real=%d warm=%d", static_cast<long long>(now),
-                static_cast<unsigned long long>(run), static_cast<long long>(written), real ? 1 : 0, warm ? 1 : 0);
-        }
         bool measured = true;
         if (real) {
             firstFrameUs = stampTimeNs / 1000 + static_cast<int64_t>((written - stampFrame) * 1e6 / rate);
-            if (warm && self.anchorRun == run && self.traceAnchorRun != run) {  // 临时：按历史延迟推算与首个实测之差
-                self.traceAnchorRun = run;
-                const int64_t predicted = self.anchorUs + static_cast<int64_t>((written - self.anchorFrames) * 1e6 / rate);
-                UNISON_TRACE("anchor t=%lld run=%llu errorUs=%lld", static_cast<long long>(now),
-                    static_cast<unsigned long long>(run), static_cast<long long>(firstFrameUs - predicted));
-            }
             if (self.startupRun != run) {
                 // 本轮首个实测：回推本轮首次回调所写首帧的发声时刻，得出本轮启动延迟，按轮平滑
                 self.startupRun = run;
@@ -292,16 +260,6 @@ private:
             firstFrameUs = now + static_cast<int64_t>(queued * 1e6 / rate);
         }
         self.receiver.render(static_cast<float*>(audio), frames, rate, firstFrameUs, real, measured);
-        if (self.traceAudioRun != run) {  // 临时
-            const float* samples = static_cast<const float*>(audio);
-            for (int32_t i = 0; i < frames * 2; ++i) {
-                if (samples[i] == 0) continue;
-                self.traceAudioRun = run;
-                UNISON_TRACE("audio t=%lld run=%llu firstFrameUs=%lld offsetFrames=%d real=%d", static_cast<long long>(now),
-                    static_cast<unsigned long long>(run), static_cast<long long>(firstFrameUs), i / 2, real ? 1 : 0);
-                break;
-            }
-        }
         return AAUDIO_CALLBACK_RESULT_CONTINUE;
     }
 
