@@ -89,7 +89,7 @@ class ChannelStrip extends StatelessWidget {
   /// 校准期间偏移不可调
   final bool calibrating;
 
-  /// 留出底部按键行；接收端显示音箱保活，设备支持黑屏时显示黑屏
+  /// 留出底部按键行：设备支持黑屏时显示黑屏，接收端在行右端显示音箱保活图标
   final bool buttonRow;
 
   /// 偏移每格 0.5ms
@@ -130,12 +130,14 @@ class ChannelStrip extends StatelessWidget {
     final follow = !device.isSource && device.volume.mode == VolumeMode.follow;
     final muted = texts.labelSmall?.copyWith(color: colors.onSurfaceVariant);
     final speaker = device.stats?.outputDevice ?? '';
+    // 很少操作的开关，收成图标按键；Tooltip 同时提供无障碍名称
     final keepAwake = device.isSource
         ? null
         : Tooltip(
-            message: '静音时播放听不见的低频信号，防止${speaker.isEmpty ? '' : '「$speaker」'}自动关机；校准时暂停',
+            message: '音箱保活：静音时播放听不见的低频信号，防止${speaker.isEmpty ? '' : '「$speaker」'}自动关机；校准时暂停',
             child: LitButton(
-              label: '音箱保活',
+              label: '',
+              icon: Icons.speaker_outlined,
               on: device.keepSpeakerAwake ?? false,
               onPressed: device.online && device.keepSpeakerAwake != null && !calibrating
                   ? () => _command(Command.keepSpeakerAwake, {
@@ -145,18 +147,13 @@ class ChannelStrip extends StatelessWidget {
                   : null,
             ),
           );
-    // 与音箱保活同行时收成图标按键
     final blackout = switch (device.blackout) {
       null => null,
-      final bool on when keepAwake == null => LitButton(
+      final bool on => LitButton(
         label: on ? '退出黑屏' : '黑屏',
         icon: Icons.bedtime_outlined,
         on: on,
         onPressed: () => _blackout(!on),
-      ),
-      final bool on => Tooltip(
-        message: on ? '退出黑屏' : '黑屏',
-        child: LitButton(label: '', icon: Icons.bedtime_outlined, on: on, onPressed: () => _blackout(!on)),
       ),
     };
     return WindowSurface(
@@ -281,9 +278,8 @@ class ChannelStrip extends StatelessWidget {
                     child: Row(
                       spacing: 6,
                       children: [
-                        if (keepAwake != null) Expanded(child: keepAwake),
-                        if (blackout != null)
-                          if (keepAwake == null) Expanded(child: blackout) else SizedBox(width: 34, child: blackout),
+                        if (blackout != null) Expanded(child: blackout) else const Spacer(),
+                        if (keepAwake != null) SizedBox(width: 34, child: keepAwake),
                       ],
                     ),
                   ),
