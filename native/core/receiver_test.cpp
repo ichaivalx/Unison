@@ -265,7 +265,8 @@ int main() {
         for (size_t i = first; i < last; ++i) value = std::max(value, std::abs(samples[i]));
         return value;
     };
-    // 一次完整脉冲：20 Hz（按满幅段过零计）、幅度 0.2、左右相同，最后一个非零帧在 4 秒处
+    // 一次完整脉冲：20 Hz（按满幅段过零计）、幅度 0.2、左右相同，最后一个非零帧在 4 秒处；淡入淡出为 0.5 秒升余弦：
+    // 0.1125 秒与 3.8875 秒处正弦在峰值，淡变进度均约 0.225，绝对值约 0.2 × (1 − cos 0.225π) / 2 ≈ 0.024（线性约 0.045）
     auto pulse = [&](const std::vector<float>& tone, int rate) {
         const int frames = static_cast<int>(tone.size() / 2);
         int firstCrossing = -1, lastCrossing = -1, crossings = 0, lastSound = -1;
@@ -281,8 +282,12 @@ int main() {
         const double hz = crossings > 1 ? (crossings - 1) * static_cast<double>(rate) / (lastCrossing - firstCrossing) : 0;
         const float level = peak(tone);
         const double seconds = (lastSound + 1.0) / rate;
-        std::cout << "keep-awake pulse: " << rate << "Hz output, level=" << level << ", frequency=" << hz << "Hz, length=" << seconds << "s\n";
-        return std::abs(level - 0.2f) <= 0.001f && std::abs(hz - 20) <= 0.1 && seconds > 3.99 && seconds <= 4.0 + 1.0 / rate;
+        auto at = [&](double time) { return std::abs(tone[static_cast<size_t>(std::lround(time * rate)) * 2]); };
+        const float fadeIn = at(0.1125), fadeOut = at(3.8875);
+        std::cout << "keep-awake pulse: " << rate << "Hz output, level=" << level << ", frequency=" << hz << "Hz, length=" << seconds
+                  << "s, fade=" << fadeIn << "/" << fadeOut << "\n";
+        return std::abs(level - 0.2f) <= 0.001f && std::abs(hz - 20) <= 0.1 && seconds > 3.99 && seconds <= 4.0 + 1.0 / rate &&
+               std::abs(fadeIn - 0.024f) <= 0.001f && std::abs(fadeOut - 0.024f) <= 0.001f;
     };
     auto sleepMs = [](int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); };
     {
