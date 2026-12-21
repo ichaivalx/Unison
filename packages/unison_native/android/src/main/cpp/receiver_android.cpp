@@ -143,14 +143,15 @@ private:
         return true;
     }
 
-    // 只对没有回调在跑的备用流调用：出声设备与已测延迟所属的设备不同时，让旧延迟作废（含核心上报的那份）
-    // 后再改上报的设备，保证上报的设备与延迟成对。同设备换流保留已测延迟。
+    // 只对没有回调在跑的备用流调用，上报的出声设备只由这里发布：设备与已测延迟所属的设备不同时，先让旧延迟
+    // 作废（含核心上报的那份）再发布，保证上报的设备与延迟成对。同设备换流保留已测延迟。
     void claimDevice() {
         const int device = AAudioStream_getDeviceId(stream);
-        if (device == latencyDeviceId) return;
-        latencyDeviceId = device;
-        haveMeasuredLatency.store(false);
-        receiver.resetOutputTiming();
+        if (device != latencyDeviceId) {
+            latencyDeviceId = device;
+            haveMeasuredLatency.store(false);
+            receiver.resetOutputTiming();
+        }
         outputDeviceId.store(device);
     }
 
@@ -344,7 +345,6 @@ private:
     }
 
     void updateOutputStats() {
-        outputDeviceId.store(AAudioStream_getDeviceId(stream));
         outputSharing.store(AAudioStream_getSharingMode(stream));
         outputPerformance.store(AAudioStream_getPerformanceMode(stream));
         outputUsage.store(AAudioStream_getUsage(stream));

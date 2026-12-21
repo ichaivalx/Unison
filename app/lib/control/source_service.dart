@@ -404,6 +404,13 @@ class SourceService implements Console {
     return stats.outputEndpoint;
   }
 
+  /// 可微调的出声端：排程所用的出声端与实际回报的一致时才有。换到的出声端延迟未知、排程仍沿用旧出声端
+  /// 期间没有，免得改到旧出声端的档案
+  String? _trimEndpoint(_Peer peer) {
+    final key = peer.endpointKey;
+    return key != null && key == _outputEndpoint(peer) ? key : null;
+  }
+
   /// 接收端当前出声端的对齐量：extra − trim − shift
   int _alignUs(_Peer peer) {
     final endpoint = peer.currentEndpoint;
@@ -689,7 +696,7 @@ class SourceService implements Console {
       case Command.trim:
         if (peer != null) {
           if (args['deltaUs'] case final num delta) {
-            if (peer.endpointKey case final key?) {
+            if (_trimEndpoint(peer) case final key?) {
               final deviceName = peer.stats?.outputDevice ?? '';
               final endpoint = peer.endpoints.putIfAbsent(key, () => _Endpoint(name: deviceName));
               if (deviceName.isNotEmpty) endpoint.name = deviceName;
@@ -1068,7 +1075,7 @@ class SourceService implements Console {
             online: peer.connection != null,
             receive: peer.receive,
             receiving: peer.connection != null && receiving.contains(peer.receiverId),
-            trimUs: peer.endpointKey == null ? null : (peer.currentEndpoint?.trimUs ?? 0),
+            trimUs: _trimEndpoint(peer) == null ? null : (peer.currentEndpoint?.trimUs ?? 0),
             volume: peer.volume,
             actualVolume: peer.actualVolume,
             stats: peer.stats,
