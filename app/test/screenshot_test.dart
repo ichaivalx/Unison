@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:unison/control/console.dart';
 import 'package:unison/control/models.dart';
 import 'package:unison/settings.dart';
@@ -12,16 +13,24 @@ import 'package:unison/ui/home.dart';
 import 'package:unison/ui/theme.dart';
 import 'package:unison_native/unison_native.dart';
 
-/// 首页在手机竖屏、平板小窗、平板横屏与桌面窗口下的截图，写入 build/screenshots 供检查布局；
-/// 溢出等渲染错误使测试失败。中文字体由 CI 下载到 build/test_fonts
+/// 首页在手机竖屏、平板小窗、平板横屏与桌面窗口下的截图及手机上的设置面板，写入 build/screenshots
+/// 供检查布局；溢出等渲染错误使测试失败。中文字体由 CI 下载到 build/test_fonts
 void main() {
-  setUpAll(_loadFonts);
+  setUpAll(() async {
+    // 设置面板读取本机设置
+    SharedPreferences.setMockInitialValues({});
+    await LocalSettings.init();
+    await _loadFonts();
+  });
 
   testWidgets('手机竖屏，接收端', (tester) async {
     await _render(tester, const Size(400, 860), self: 'phone', top: 28);
     await _shot(tester, 'phone');
     await _scrollToEnd(tester, 400);
     await _shot(tester, 'phone-bottom');
+    await tester.tap(find.byTooltip('设置'));
+    await tester.pumpAndSettle();
+    await _shot(tester, 'phone-settings');
     await tester.pumpWidget(const SizedBox());
   });
 

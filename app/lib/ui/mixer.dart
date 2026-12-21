@@ -45,8 +45,8 @@ class _MixerState extends State<Mixer> {
   Widget build(BuildContext context) {
     final state = widget.state;
     final calibrating = state.calibration.stage == CalibrationStage.running;
-    // 有设备可黑屏或有接收端（音箱保活）时各条都留出按键行，推子保持对齐
-    final buttonRow = state.devices.any((d) => d.blackout != null || !d.isSource);
+    // 有设备可黑屏时各条都留出按键的位置，推子保持对齐
+    final blackout = state.devices.any((d) => d.blackout != null);
     return Scrollbar(
       controller: _scroll,
       child: ListView.separated(
@@ -63,7 +63,7 @@ class _MixerState extends State<Mixer> {
             device: device,
             source: state.source,
             calibrating: calibrating,
-            buttonRow: buttonRow,
+            blackoutRow: blackout,
           );
         },
       ),
@@ -79,7 +79,7 @@ class ChannelStrip extends StatelessWidget {
     required this.device,
     required this.source,
     required this.calibrating,
-    required this.buttonRow,
+    required this.blackoutRow,
   });
 
   final Console console;
@@ -89,8 +89,8 @@ class ChannelStrip extends StatelessWidget {
   /// 校准期间偏移不可调
   final bool calibrating;
 
-  /// 留出底部按键行：设备支持黑屏时显示黑屏，接收端在行右端显示音箱保活图标
-  final bool buttonRow;
+  /// 留出黑屏按键的位置；设备支持黑屏时显示按键
+  final bool blackoutRow;
 
   /// 偏移每格 0.5ms
   static const _offsetStep = 500;
@@ -129,33 +129,6 @@ class ChannelStrip extends StatelessWidget {
     final volume = ((device.actualVolume ?? device.volume.level) * 100).round();
     final follow = !device.isSource && device.volume.mode == VolumeMode.follow;
     final muted = texts.labelSmall?.copyWith(color: colors.onSurfaceVariant);
-    final speaker = device.stats?.outputDevice ?? '';
-    // 很少操作的开关，收成图标按键；Tooltip 同时提供无障碍名称
-    final keepAwake = device.isSource
-        ? null
-        : Tooltip(
-            message: '音箱保活：静音时播放听不见的低频信号，防止${speaker.isEmpty ? '' : '「$speaker」'}自动关机；校准时暂停',
-            child: LitButton(
-              label: '',
-              icon: Icons.speaker_outlined,
-              on: device.keepSpeakerAwake ?? false,
-              onPressed: device.online && device.keepSpeakerAwake != null && !calibrating
-                  ? () => _command(Command.keepSpeakerAwake, {
-                      'endpoint': device.stats!.outputEndpoint,
-                      'on': !device.keepSpeakerAwake!,
-                    })
-                  : null,
-            ),
-          );
-    final blackout = switch (device.blackout) {
-      null => null,
-      final bool on => LitButton(
-        label: on ? '退出黑屏' : '黑屏',
-        icon: Icons.bedtime_outlined,
-        on: on,
-        onPressed: () => _blackout(!on),
-      ),
-    };
     return WindowSurface(
       child: AnimatedOpacity(
         duration: const Duration(milliseconds: 200),
@@ -180,6 +153,14 @@ class ChannelStrip extends StatelessWidget {
                       Row(
                         children: [
                           Icon(_icon, size: 16, color: device.isSource ? colors.primary : colors.onSurfaceVariant),
+                          // 只提示状态，开关在设置面板
+                          if (device.keepSpeakerAwake == true) ...[
+                            const SizedBox(width: 4),
+                            Tooltip(
+                              message: '音箱保活已开启',
+                              child: Icon(Icons.speaker_outlined, size: 14, color: colors.primary),
+                            ),
+                          ],
                           const Spacer(),
                           if (self) Tag('本机', color: colors.primary),
                         ],
@@ -270,18 +251,20 @@ class ChannelStrip extends StatelessWidget {
                         onSteps: (steps) => _command(Command.trim, {'deltaUs': steps * _offsetStep}),
                       ),
               ),
-              if (buttonRow)
+              if (blackoutRow)
                 Padding(
                   padding: const EdgeInsets.fromLTRB(10, 0, 10, 12),
                   child: SizedBox(
                     height: 34,
-                    child: Row(
-                      spacing: 6,
-                      children: [
-                        if (blackout != null) Expanded(child: blackout) else const Spacer(),
-                        if (keepAwake != null) SizedBox(width: 34, child: keepAwake),
-                      ],
-                    ),
+                    child: switch (device.blackout) {
+                      null => null,
+                      final on => LitButton(
+                        label: on ? '退出黑屏' : '黑屏',
+                        icon: Icons.bedtime_outlined,
+                        on: on,
+                        onPressed: () => _blackout(!on),
+                      ),
+                    },
                   ),
                 ),
             ],

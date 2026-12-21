@@ -23,7 +23,7 @@ class Panel extends StatelessWidget {
   );
 }
 
-/// 调音台式的按键：开启时点亮；label 为空时只显示图标
+/// 调音台式的按键：开启时点亮
 class LitButton extends StatelessWidget {
   const LitButton({super.key, required this.label, required this.on, this.onPressed, this.icon, this.height = 34});
 
@@ -57,15 +57,14 @@ class LitButton extends StatelessWidget {
               spacing: 6,
               children: [
                 if (icon case final icon?) Icon(icon, size: 16, color: foreground),
-                if (label.isNotEmpty)
-                  Flexible(
-                    child: Text(
-                      label,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: context.texts.labelLarge?.copyWith(color: foreground, fontWeight: FontWeight.w600),
-                    ),
+                Flexible(
+                  child: Text(
+                    label,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: context.texts.labelLarge?.copyWith(color: foreground, fontWeight: FontWeight.w600),
                   ),
+                ),
               ],
             ),
           ),

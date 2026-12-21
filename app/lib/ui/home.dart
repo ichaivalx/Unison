@@ -79,7 +79,7 @@ class _Home extends StatelessWidget {
               ),
             IconButton(
               tooltip: '设置',
-              onPressed: () => showSettingsSheet(context),
+              onPressed: () => showSettingsSheet(context, console),
               icon: const Icon(Icons.tune_rounded),
             ),
           ],
