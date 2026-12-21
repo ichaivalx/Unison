@@ -188,12 +188,19 @@ int main() {
         return condition();
     };
     auto needs = [&] { return receiver.needsOutput(); };
-    // 需要输出：最后一个包的本机播放期限过去满 1 秒后不再需要（PING/PONG 不算），新包或音源的唤醒提示立即需要。
+    // 需要输出：非全零的包立即需要，其本机播放期限过去满 1 秒后不再需要；PING/PONG 与全零的包不算。
     drain();
     if (!receiver.start("127.0.0.1") || subscribedId() != id) return 30;
     synchronizeClock();
     receiver.setOffsetUs(0);
     if (needs()) { std::cerr << "Output needed before audio\n"; return 31; }
+    {
+        std::array<unsigned char, 988> silent = audio;
+        std::fill(silent.begin() + 28, silent.end(), 0);
+        put(silent.data() + 8, 2990, 4); put(silent.data() + 12, unison::monotonicUs() + 50'000, 8); send(silent);
+        if (waitUntil(needs, 200'000)) { std::cerr << "Zero packet needed output\n"; return 35; }
+    }
+    for (int i = 0; i < 480; ++i) put(audio.data() + 28 + 2 * i, 1000, 2);
     for (int round = 0; round < 2; ++round) {
         const int64_t lastPlay = unison::monotonicUs() + 50'000;
         put(audio.data() + 8, 3000 + round, 4); put(audio.data() + 12, lastPlay, 8); send(audio);
@@ -201,12 +208,6 @@ int main() {
         std::this_thread::sleep_for(std::chrono::microseconds(std::max<int64_t>(0, lastPlay + 505'000 - unison::monotonicUs())));
         if (!needs()) { std::cerr << "Output released within 1s after deadline\n"; return 33; }
         if (!waitUntil([&] { return !needs(); }, 800'000)) { std::cerr << "Output still needed after deadline\n"; return 34; }
-    }
-    {
-        std::array<unsigned char, 8> wake{}; put(wake.data(), unison::kMagic, 4); wake[4] = 1;
-        wake[5] = static_cast<unsigned char>(unison::MsgType::Wake);
-        send(wake);
-        if (!waitUntil(needs, 200'000)) { std::cerr << "Wake did not need output\n"; return 35; }
     }
     receiver.stop();
     // 输出延迟：未渲染时为 null；即使未收到音频，首次 render 直接采用样本，后续按 EMA 平滑；resetOutputTiming 与 start 清空。

@@ -123,9 +123,8 @@ bool sameAddress(const sockaddr_in& a, const sockaddr_in& b) {
     return a.sin_addr.s_addr == b.sin_addr.s_addr && a.sin_port == b.sin_port;
 }
 
-// 最后一个音频包的播放期限过去后仍需要输出的时间；音源的唤醒提示的有效期。
+// 最后一个非全零音频包的播放期限过去后仍需要输出的时间。
 constexpr int64_t kIdleHoldUs = 1'000'000;
-constexpr int64_t kWakeHoldUs = 2'000'000;
 
 // 音箱保活脉冲：开启时，上次有效信号（超过幅度的节目，或一次播完的脉冲）之后满一个间隔即到期；到期后从真正
 // 渲染出来起按已生成帧数播放 3 秒约 −30 dBFS 的 20 Hz 正弦。节目超过该幅度即淡出并重新计时。
@@ -274,11 +273,10 @@ struct Receiver::State {
     bool hasOutputLatency = false;
     double outputLatencyUs = 0;
     double kernelScale = 1;
-    // 已收到音频包中最晚的播放期限，收包时按当时的时钟差与偏移换算到本机时钟，之后不随它们变化
+    // 已收到的非全零音频包中最晚的播放期限，收包时按当时的时钟差与偏移换算到本机时钟，之后不随它们变化。
+    // 全零的包不算：没有内容的输出会让部分蓝牙音箱停在出底噪的状态。
     bool haveLatestPlay = false;
     int64_t latestDeadlineUs = 0;
-    // 音源唤醒提示的有效期限（本机时钟）
-    int64_t wakeUntilUs = 0;
     bool forceOutput = false;
     KeepAwake keepAwake;
 #ifdef _WIN32
@@ -422,8 +420,10 @@ struct Receiver::State {
             auto key = std::make_pair(playTime, seq);
             Packet packet{};
             packet.seq = seq;
+            bool content = false;
             for (size_t i = 0; i < packet.pcm.size(); ++i) {
                 auto value = static_cast<int16_t>(readLe(p + kAudioFieldsSize + 2 * i, 2));
+                content = content || value != 0;
                 packet.pcm[i] = static_cast<float>(value) / 32768.0f;
             }
             // 提前分配 map 节点，转移到共享缓冲时不再分配内存。
@@ -433,8 +433,10 @@ struct Receiver::State {
             {
                 std::lock_guard<std::mutex> lock(mutex);
                 if (!haveSequence || static_cast<int32_t>(seq - highestSequence) > 0) { highestSequence = seq; haveSequence = true; }
-                const auto deadline = static_cast<int64_t>(std::llround(playTime + kPacketUs - clockOffset + userOffsetUs));
-                if (!haveLatestPlay || deadline > latestDeadlineUs) { latestDeadlineUs = deadline; haveLatestPlay = true; }
+                if (content) {
+                    const auto deadline = static_cast<int64_t>(std::llround(playTime + kPacketUs - clockOffset + userOffsetUs));
+                    if (!haveLatestPlay || deadline > latestDeadlineUs) { latestDeadlineUs = deadline; haveLatestPlay = true; }
+                }
                 if (reading && playTime + kPacketUs <= readTime) {
                     ++late;
                     // 收包减去本机应播时刻；仅错过输出队列写入期限时可能为负。
@@ -452,9 +454,6 @@ struct Receiver::State {
                     }
                 }
             }
-        } else if (type == MsgType::Wake && bytes == 0) {
-            std::lock_guard<std::mutex> lock(mutex);
-            wakeUntilUs = now + kWakeHoldUs;
         } else if (type == MsgType::Bye && bytes == 0) {
             if (fixedSource) selectSource(source, now);
             else {
@@ -643,7 +642,6 @@ bool Receiver::start(const std::string& sourceIp) {
         s.hasOutputLatency = false;
         s.outputLatencyUs = 0;
         s.haveLatestPlay = false;
-        s.wakeUntilUs = 0;
         s.forceOutput = false;
         s.keepAwake = KeepAwake{};
     }
@@ -704,7 +702,7 @@ bool Receiver::needsOutput() {
     auto& s = *state_;
     std::lock_guard<std::mutex> lock(s.mutex);
     const int64_t now = monotonicUs();
-    if (s.forceOutput || now < s.wakeUntilUs) return true;
+    if (s.forceOutput) return true;
     // 渲染时为插值保留的旧包不算，按最晚的本机播放期限判断。
     if (s.clockReady && s.haveLatestPlay && now < s.latestDeadlineUs + kIdleHoldUs) return true;
     return s.keepAwake.due(now) || s.keepAwake.sounding();

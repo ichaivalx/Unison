@@ -26,7 +26,6 @@
 //             u32 sampleRate, u8 channels, u8 sampleFormat（1 = s16 交错）, u16 frames, 然后 PCM
 //             音频固定 48000 Hz、2 声道、s16、每包 240 帧（5 ms，960 字节 PCM）
 //   BYE       任一方 → 对方，无负载：接收端退订 / 音源停止
-//   WAKE      音源 → 各订阅者，无负载：音源开始有要采集的播放、音频即将到来，接收端据此提前恢复输出
 //   SET_LATENCY 仅接受来自 127.0.0.1：本机 App → 音源进程
 //             i32 latencyUs（目标延迟，playTimeUs = 采集时刻 + latencyUs）
 #pragma once
@@ -50,7 +49,6 @@ enum class MsgType : uint8_t {
   Audio = 5,
   Bye = 6,
   SetLatency = 7,
-  Wake = 8,
 };
 
 constexpr uint8_t kSampleFormatS16 = 1;

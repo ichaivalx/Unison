@@ -75,10 +75,7 @@ internal class SourceSession(private val excludeUid: Int, @Volatile var latencyU
     fun start() {
         try {
             channel = DatagramChannel.open().apply { configureBlocking(false); socket().broadcast = true; bind(InetSocketAddress(SOURCE_PORT)) }
-            effect = EffectSource().also {
-                it.onSessionsChanged = { publishStatus() }
-                it.onPlaybackStarted = { wake() }
-            }
+            effect = EffectSource().also { it.onSessionsChanged = { publishStatus() } }
             checkNotNull(effect).start(excludeUid, localDelayUs, channelDelays)
             val udp = checkNotNull(channel)
             val name = android.os.Build.MODEL.toByteArray(Charsets.UTF_8)
@@ -310,16 +307,6 @@ internal class SourceSession(private val excludeUid: Int, @Volatile var latencyU
                     stream.chunks.removeFirst()
                 }
             }
-        }
-    }
-
-    /** 提示各订阅者音频即将到来，提前恢复输出 */
-    private fun wake() {
-        val udp = channel ?: return
-        val now = System.nanoTime()
-        val packet = message(8, 0)
-        for ((subscriber, sub) in subscribers.entries) {
-            if (now - sub.lastNs < SUBSCRIBE_TIMEOUT_NS) send(udp, packet, subscriber, "wake_send")
         }
     }
 
